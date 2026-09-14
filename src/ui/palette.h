@@ -1,10 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-// palette.h: the colors, kept apart from render.h.
-//
-// Separate because render.h pulls in SDL_ttf, and things that only want to
-// know what color something is should not have to have a font library. The
-// Xbox 360 skeleton is the first caller that could not include render.h.
+// palette.h: the colors, kept apart from render.h, which pulls in SDL_ttf.
 
 #pragma once
 
@@ -39,8 +35,27 @@ constexpr Color Platform   { 0xF5, 0xA6, 0x23 };   // the rainbow's orange
 constexpr Color Platform   { 0x93, 0x98, 0xA8 };
 #endif
 constexpr Color Danger     { 0xE5, 0x5B, 0x5B };
+// The star beside a community score. Warmer than the accent, so a rating
+// reads as a rating rather than as something to press.
+constexpr Color Rating     { 0xF5, 0xC2, 0x42 };
 constexpr Color Shadow     { 0x00, 0x00, 0x00, 0x99 };
 // Behind subtitle text, where a soft shadow would not separate it from a
 // bright picture.
 constexpr Color Outline    { 0x00, 0x00, 0x00 };
+// A gradient from the first to the second; a flat one names the same color
+// twice.
+struct ServerTint { Color from; Color to; const char* name; };
+inline constexpr ServerTint kServerTints[] = {
+    { { 0x8B, 0x5C, 0xF6 }, { 0x5B, 0x2E, 0xC6 }, "violet"  },
+    { { 0x00, 0xA4, 0xDC }, { 0x00, 0x5F, 0x9E }, "blue"    },
+    { { 0x14, 0xB8, 0xA6 }, { 0x0B, 0x6E, 0x63 }, "teal"    },
+    { { 0x4A, 0xC0, 0x5F }, { 0x24, 0x77, 0x33 }, "green"   },
+    { { 0xF5, 0xC2, 0x42 }, { 0xC2, 0x8A, 0x0E }, "amber"   },
+    { { 0xF5, 0xA6, 0x23 }, { 0xC4, 0x5D, 0x0C }, "orange"  },
+    { { 0xE5, 0x5B, 0x5B }, { 0xA0, 0x28, 0x35 }, "red"     },
+    { { 0x6B, 0x74, 0x8B }, { 0x30, 0x36, 0x45 }, "slate"   },
+};
+inline constexpr int kServerTintCount =
+    (int)(sizeof(kServerTints) / sizeof(kServerTints[0]));
+
 }  // namespace Palette

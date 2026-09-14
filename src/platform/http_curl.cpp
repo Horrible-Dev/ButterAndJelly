@@ -2,10 +2,9 @@
 
 // http_curl.cpp: libcurl implementation of core/http.h.
 //
-// Shared by both targets. The only divergence is Init(): on the console the
-// network stack has to be brought up through nn::ac before any socket call
-// will succeed, and there is no system CA store, so we point curl at a
-// bundle shipped inside the .wuhb.
+// The only divergence is Init(): the console brings its network stack up
+// through nn::ac and has no system CA store, so curl is pointed at a bundle
+// shipped inside the .wuhb.
 
 #include "core/http.h"
 #include "core/log.h"
@@ -14,6 +13,7 @@
 #include <curl/curl.h>
 
 #include <cstdio>
+#include <cstdlib>
 #include <atomic>
 #include <cstring>
 #include <mutex>
@@ -63,11 +63,9 @@ size_t WriteToSink(char* ptr, size_t size, size_t nmemb, void* userdata)
 }
 
 #ifdef __WIIU__
-// The console's default socket buffers are small, and segments were arriving
-// at 0.5 to 1.9 Mbit/s against a 2.5 Mbit/s stream: a fifth of realtime,
-// while the server was serving at more than ten times realtime. A larger
-// receive buffer and window scaling are what the Wii U's stack needs to move
-// data at any speed.
+// The console's default socket buffers are small: segments arrived at 0.5 to
+// 1.9 Mbit/s against a 2.5 Mbit/s stream while the server served ten times
+// realtime. A larger receive buffer and window scaling fix it.
 int ConfigureSocket(void*, curl_socket_t socket, curlsocktype)
 {
     int receiveBuffer = 256 * 1024;
@@ -108,6 +106,12 @@ void ApplyCommonOptions(CURL* curl, const std::string& url)
     curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
     curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
     curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 5L);
+    // curl turns a redirected POST into a GET unless told otherwise, which
+    // is how a server behind a plain-to-TLS redirect answers 400 to a sign
+    // in: the body never arrives and the route is a GET one. 303 is left
+    // alone, because becoming a GET is what a 303 means.
+    curl_easy_setopt(curl, CURLOPT_POSTREDIR,
+                     (long)(CURL_REDIR_POST_301 | CURL_REDIR_POST_302));
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, g_timeoutSeconds);
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 10L);
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
@@ -143,6 +147,39 @@ size_t CollectHeaders(char* data, size_t size, size_t nmemb, void* userp)
     return total;
 }
 
+// Watches the headers go past for the one that says how long the body is,
+// and says so straight away. Waiting for the transfer to end is no use to
+// something that will be reading for the length of a song.
+struct LengthWatch {
+    const HttpLengthFn* fn = nullptr;
+    bool told = false;
+};
+
+size_t WatchForLength(char* data, size_t size, size_t nmemb, void* userp)
+{
+    const size_t total = size * nmemb;
+    LengthWatch* watch = static_cast<LengthWatch*>(userp);
+    if (watch->told || !watch->fn || !*watch->fn) return total;
+
+    // "Content-Length: 4096", case insensitive as headers always are.
+    static const char kName[] = "content-length:";
+    if (total > sizeof(kName)) {
+        std::string line(data, total);
+        std::string lower = line;
+        for (char& ch : lower) {
+            if (ch >= 'A' && ch <= 'Z') ch = (char)(ch - 'A' + 'a');
+        }
+        if (lower.compare(0, sizeof(kName) - 1, kName) == 0) {
+            const long long length = atoll(line.c_str() + sizeof(kName) - 1);
+            if (length > 0) {
+                watch->told = true;
+                (*watch->fn)(length);
+            }
+        }
+    }
+    return total;
+}
+
 // "Set-Cookie: name=value; Path=/" reduces to what a Cookie header needs.
 std::string FirstSetCookie(const std::string& headers)
 {
@@ -173,11 +210,27 @@ std::string FirstSetCookie(const std::string& headers)
 HttpResponse Perform(CURL* curl, curl_slist* headerList)
 {
     HttpResponse resp;
+
+    // curl's own string for any TLS failure is "SSL connect error", which
+    // says nothing about which of a dozen reasons it was. The backend writes
+    // the real one here. It has to outlive the transfer, so it lives beside
+    // it rather than with the rest of the options.
+    char detail[CURL_ERROR_SIZE];
+    detail[0] = '\0';
+    curl_easy_setopt(curl, CURLOPT_ERRORBUFFER, detail);
+
     const CURLcode rc = curl_easy_perform(curl);
     if (rc != CURLE_OK) {
-        resp.error = curl_easy_strerror(rc);
+        resp.error = (detail[0] != '\0') ? detail : curl_easy_strerror(rc);
     }
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &resp.status);
+    {
+        char* landed = nullptr;
+        if (curl_easy_getinfo(curl, CURLINFO_EFFECTIVE_URL, &landed) == CURLE_OK &&
+            landed) {
+            resp.effectiveUrl = landed;
+        }
+    }
     if (headerList) curl_slist_free_all(headerList);
     curl_easy_cleanup(curl);
     return resp;
@@ -286,11 +339,17 @@ struct StringRequest {
         return true;
     }
 
-    HttpResponse finish()
+    HttpResponse finish(const char* verb, const std::string& url)
     {
+        const uint64_t started = Log::Verbose() ? Platform::NowMs() : 0;
         HttpResponse done = Perform(curl, list);
         done.body      = std::move(body);
         done.setCookie = FirstSetCookie(rawHeaders);
+        LOGV("[http] %s %s -> %ld, %lu bytes, %lums%s%s", verb,
+             Log::Redact(url).c_str(), done.status,
+             (unsigned long)done.body.size(),
+             (unsigned long)(Platform::NowMs() - started),
+             done.error.empty() ? "" : ", ", done.error.c_str());
         return done;
     }
 };
@@ -303,7 +362,7 @@ HttpResponse Get(const std::string& url, const HttpHeaders& headers)
         resp.error = "curl_easy_init failed";
         return resp;
     }
-    return request.finish();
+    return request.finish("GET", url);
 }
 
 HttpResponse Post(const std::string& url,
@@ -319,7 +378,7 @@ HttpResponse Post(const std::string& url,
     curl_easy_setopt(request.curl, CURLOPT_POST, 1L);
     curl_easy_setopt(request.curl, CURLOPT_POSTFIELDS, body.c_str());
     curl_easy_setopt(request.curl, CURLOPT_POSTFIELDSIZE, (long)body.size());
-    return request.finish();
+    return request.finish("POST", url);
 }
 
 HttpResponse Delete(const std::string& url, const HttpHeaders& headers)
@@ -331,7 +390,7 @@ HttpResponse Delete(const std::string& url, const HttpHeaders& headers)
         return resp;
     }
     curl_easy_setopt(request.curl, CURLOPT_CUSTOMREQUEST, "DELETE");
-    return request.finish();
+    return request.finish("DELETE", url);
 }
 
 bool GetToFile(const std::string& url,
@@ -367,14 +426,29 @@ bool GetToFile(const std::string& url,
 
 HttpResponse GetStreaming(const std::string& url,
                           const HttpSink& sink,
-                          const HttpHeaders& headers)
+                          const HttpHeaders& headers,
+                          const HttpLengthFn& onLength)
 {
     HttpResponse resp;
     CURL* curl = curl_easy_init();
     if (!curl) { resp.error = "curl_easy_init failed"; return resp; }
 
+    LengthWatch watch{ &onLength, false };
+    if (onLength) {
+        curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, WatchForLength);
+        curl_easy_setopt(curl, CURLOPT_HEADERDATA, &watch);
+    }
+
     SinkCtx ctx{ &sink, false };
     ApplyCommonOptions(curl, url);
+
+    // A total timeout would cut every track off at the same moment, since
+    // the sink holds the stream back on purpose. This watches for a
+    // connection that has stopped moving instead.
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 0L);
+    curl_easy_setopt(curl, CURLOPT_LOW_SPEED_LIMIT, 1L);
+    curl_easy_setopt(curl, CURLOPT_LOW_SPEED_TIME, g_timeoutSeconds);
+
     curl_slist* list = BuildHeaderList(headers);
     if (list) curl_easy_setopt(curl, CURLOPT_HTTPHEADER, list);
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, WriteToSink);

@@ -3,8 +3,7 @@
 // discovery.cpp: Jellyfin's UDP auto-discovery.
 //
 // The server listens on UDP 7359 and answers the literal string
-// "who is JellyfinServer?" with a small JSON object naming itself. This is
-// the primary path; manual entry is the fallback.
+// "who is JellyfinServer?" with a small JSON object naming itself.
 
 #include "core/jellyfin.h"
 
@@ -175,12 +174,12 @@ std::vector<JfServer> JellyfinClient::Discover(int waitMs)
     if (localIp != 0) {
         targets[1] = (localIp & 0xFFFFFF00u) | 0xFFu;
         targetCount = 2;
-        LOGF("[discovery] local %u.%u.%u.%u, also probing %u.%u.%u.255",
+        LOGV("[discovery] local %u.%u.%u.%u, also probing %u.%u.%u.255",
              (localIp >> 24) & 0xFF, (localIp >> 16) & 0xFF,
              (localIp >> 8) & 0xFF, localIp & 0xFF,
              (localIp >> 24) & 0xFF, (localIp >> 16) & 0xFF, (localIp >> 8) & 0xFF);
     } else {
-        LOGF("[discovery] local address unknown, global broadcast only");
+        LOGV("[discovery] local address unknown, global broadcast only");
     }
 
     // Two rounds: the first packet is often lost while wifi finishes waking
@@ -194,7 +193,7 @@ std::vector<JfServer> JellyfinClient::Discover(int waitMs)
 
             const long sent = sendto(sock, kProbeMessage, sizeof(kProbeMessage) - 1,
                                      0, (sockaddr*)&dest, sizeof(dest));
-            LOGF("[discovery] probe %u.%u.%u.%u -> sendto returned %ld (errno=%d)",
+            LOGV("[discovery] probe %u.%u.%u.%u -> sendto returned %ld (errno=%d)",
                  (targets[t] >> 24) & 0xFF, (targets[t] >> 16) & 0xFF,
                  (targets[t] >> 8) & 0xFF, targets[t] & 0xFF, sent,
                  sent < 0 ? SocketError() : 0);
@@ -224,7 +223,7 @@ std::vector<JfServer> JellyfinClient::Discover(int waitMs)
         if (ready == 0) {
             // If this lands far short of the window, select() is not honouring
             // its timeout and the whole listen phase never really happened.
-            LOGF("[discovery] select() timed out after %lums of %lums",
+            LOGV("[discovery] select() timed out after %lums of %lums",
                  (unsigned long)(Platform::NowMs() - startedAt),
                  (unsigned long)windowMs);
             break;
@@ -243,7 +242,7 @@ std::vector<JfServer> JellyfinClient::Discover(int waitMs)
 
         JsonDoc doc(std::string(buf, (size_t)n));
         if (!doc.valid()) {
-            LOGF("[discovery] ignoring %ld bytes that are not JSON", n);
+            LOGV("[discovery] ignoring %ld bytes that are not JSON", n);
             continue;
         }
 
@@ -276,7 +275,7 @@ std::vector<JfServer> JellyfinClient::Discover(int waitMs)
             }
         }
         if (!duplicate) {
-            LOGF("[discovery] reply: %s at %s", srv.name.c_str(), srv.address.c_str());
+            LOGV("[discovery] reply: %s at %s", srv.name.c_str(), srv.address.c_str());
             found.push_back(srv);
         }
     }
@@ -333,14 +332,14 @@ std::vector<JfServer> JellyfinClient::Discover(int waitMs)
                 if (srv.address.empty()) continue;
                 if (srv.name.empty()) srv.name = "Jellyfin";
 
-                LOGF("[discovery] retry found %s at %s",
+                LOGV("[discovery] retry found %s at %s",
                      srv.name.c_str(), srv.address.c_str());
                 found.push_back(srv);
                 break;
             }
 
             if (found.empty()) {
-                LOGF("[discovery] retry gave up after %lums, last recvfrom=%ld errno=%d",
+                LOGV("[discovery] retry gave up after %lums, last recvfrom=%ld errno=%d",
                      (unsigned long)(Platform::NowMs() - retryStart),
                      lastResult, lastErrno);
             }
@@ -352,6 +351,6 @@ std::vector<JfServer> JellyfinClient::Discover(int waitMs)
     WSACleanup();
 #endif
 
-    LOGF("[discovery] finished with %lu server(s)", (unsigned long)found.size());
+    LOGV("[discovery] finished with %lu server(s)", (unsigned long)found.size());
     return found;
 }

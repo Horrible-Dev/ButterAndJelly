@@ -36,11 +36,8 @@ int NextPowerOfTwo(int value)
     return result;
 }
 
-// A texture holding what the surface holds.
-//
-// SDL_CreateTextureFromSurface everywhere but the Xbox 360, which uses a
-// streaming texture: static textures there all sample one texture's pixels,
-// while the streaming path is the one that console is known to run well.
+// SDL_CreateTextureFromSurface everywhere but the Xbox 360, where static
+// textures all sample one texture's pixels and streaming ones do not.
 SDL_Texture* TextureFromSurface(SDL_Renderer* renderer, SDL_Surface* surface)
 {
 #if !defined(_XENON)
@@ -98,17 +95,10 @@ Renderer::~Renderer()
     shutdown();
 }
 
-bool Renderer::init(SDL_Renderer* sdl, const std::string& fontDir)
+bool Renderer::openFonts()
 {
-    sdl_ = sdl;
-
-    if (!TextFont::initLibrary()) {
-        LOGF("[ui] the text backend would not start: %s", TextFont::lastError());
-        return false;
-    }
-
-    const std::string regular = fontDir + "/NotoSans-Regular.ttf";
-    const std::string bold    = fontDir + "/NotoSans-Bold.ttf";
+    const std::string regular = fontDir_ + "/NotoSans-Regular.ttf";
+    const std::string bold    = fontDir_ + "/NotoSans-Bold.ttf";
 
     const FontSize sizes[] = { FontSize::Small, FontSize::Body, FontSize::Title,
                                FontSize::Huge,  FontSize::Display };
@@ -117,13 +107,42 @@ bool Renderer::init(SDL_Renderer* sdl, const std::string& fontDir)
         const bool heavy = (s == FontSize::Title || s == FontSize::Huge ||
                             s == FontSize::Display);
         const std::string& path = heavy ? bold : regular;
-        if (!fonts_[(int)s].open(path, PixelSizeFor(s))) {
+        fonts_[(int)s].close();
+        if (!fonts_[(int)s].open(path, toPixels(PixelSizeFor(s)))) {
             LOGF("[ui] could not open %s: %s", path.c_str(), TextFont::lastError());
             return false;
         }
     }
-
     return true;
+}
+
+bool Renderer::init(SDL_Renderer* sdl, const std::string& fontDir)
+{
+    sdl_ = sdl;
+    fontDir_ = fontDir;
+
+    if (!TextFont::initLibrary()) {
+        LOGF("[ui] the text backend would not start: %s", TextFont::lastError());
+        return false;
+    }
+    return openFonts();
+}
+
+void Renderer::setPixelScale(float scale)
+{
+    if (scale < 1.0f) scale = 1.0f;
+    // Rasterizing is not free, so ignore the rounding noise a window resize
+    // produces and only recut the glyphs on a real change.
+    if (scale > pixelScale_ - 0.01f && scale < pixelScale_ + 0.01f) return;
+
+    pixelScale_ = scale;
+    clearTextCache();
+    openFonts();
+
+    // The icon font is opened by path, so force the next set to take.
+    const std::string icons = iconFontPath_;
+    iconFontPath_.clear();
+    if (!icons.empty()) setIconFont(icons);
 }
 
 void Renderer::shutdown()
@@ -133,11 +152,18 @@ void Renderer::shutdown()
     }
     textCache_.clear();
 
+    for (auto& ramp : ramps_) {
+        if (ramp.second) SDL_DestroyTexture(ramp.second);
+    }
+    ramps_.clear();
+
     // Every face has to go before the library does, or closing one afterwards
     // walks into a freed FreeType.
     for (TextFont& f : fonts_) f.close();
     iconFont_.close();
     iconFontPath_.clear();
+    uiIconFont_.close();
+    uiIconFontPath_.clear();
     TextFont::shutdownLibrary();
     sdl_ = nullptr;
 }
@@ -151,6 +177,12 @@ namespace {
 // Icons share the text cache. The slot sits past every FontSize so a glyph
 // and a string cannot key to the same entry.
 constexpr int kIconCacheSlot = 100;
+// A slot of its own, so a controller prompt and an interface icon sharing a
+// codepoint cannot collide in the cache.
+constexpr int kUiIconCacheSlot = 101;
+// Opened once at this height and fitted down. Generous, because scaling a
+// glyph up is what makes an icon look soft and scaling one down does not.
+constexpr int kUiIconPixels = 96;
 }  // namespace
 
 // ------------------------------------------------------------- primitives
@@ -159,6 +191,93 @@ void Renderer::clear(Color c)
 {
     SDL_SetRenderDrawColor(sdl_, c.r, c.g, c.b, c.a);
     SDL_RenderClear(sdl_);
+}
+
+// libSDL2x's Xbox backend only reprograms the scissor when the rectangle
+// changes: the enabled flag's dirty bit clears without acting, so passing
+// null leaves the old scissor in force. Every path here sets a rectangle,
+// and popping the last sets the whole screen.
+void Renderer::pushClip(const SDL_Rect& r)
+{
+    SDL_Rect want = r;
+    if (!clips_.empty()) {
+        SDL_Rect outer = clips_.back();
+        if (!SDL_IntersectRect(&outer, &r, &want)) {
+            // No overlap at all. An empty rectangle rather than none, so
+            // nothing draws instead of everything.
+            want = { outer.x, outer.y, 0, 0 };
+        }
+    }
+    clips_.push_back(want);
+    SDL_RenderSetClipRect(sdl_, &want);
+}
+
+void Renderer::popClip()
+{
+    if (clips_.empty()) return;
+    clips_.pop_back();
+    if (!clips_.empty()) {
+        SDL_Rect back = clips_.back();
+        SDL_RenderSetClipRect(sdl_, &back);
+        return;
+    }
+    int w = 0, h = 0;
+    SDL_RenderGetLogicalSize(sdl_, &w, &h);
+    if (w <= 0 || h <= 0) SDL_GetRendererOutputSize(sdl_, &w, &h);
+    const SDL_Rect all = { 0, 0, w, h };
+    SDL_RenderSetClipRect(sdl_, &all);
+}
+
+SDL_Texture* Renderer::rampFor(bool horizontal, int fromAlpha, int toAlpha)
+{
+    const Uint32 key = ((Uint32)(horizontal ? 1 : 0) << 16) |
+                       ((Uint32)(fromAlpha & 0xFF) << 8) |
+                       (Uint32)(toAlpha & 0xFF);
+    auto it = ramps_.find(key);
+    if (it != ramps_.end()) return it->second;
+
+    constexpr int kSteps = 256;
+    const int w = horizontal ? kSteps : 1;
+    const int h = horizontal ? 1 : kSteps;
+
+    SDL_Surface* surf = SDL_CreateRGBSurfaceWithFormat(0, w, h, 32,
+                                                       SDL_PIXELFORMAT_ARGB8888);
+    if (!surf) return nullptr;
+    Uint32* pixels = (Uint32*)surf->pixels;
+    for (int i = 0; i < kSteps; ++i) {
+        const int a = fromAlpha + ((toAlpha - fromAlpha) * i) / (kSteps - 1);
+        // White, so a color modulation at draw time decides the hue and
+        // only the alpha ramp lives in the texture.
+        pixels[i] = ((Uint32)(a & 0xFF) << 24) | 0x00FFFFFFu;
+    }
+
+    SDL_Texture* tex = SDL_CreateTextureFromSurface(sdl_, surf);
+    SDL_FreeSurface(surf);
+    if (!tex) return nullptr;
+    SDL_SetTextureBlendMode(tex, SDL_BLENDMODE_BLEND);
+    // Without this the ramp is resampled with nearest and bands exactly the
+    // way the rectangles it replaced did.
+    SDL_SetTextureScaleMode(tex, SDL_ScaleModeLinear);
+    ramps_[key] = tex;
+    return tex;
+}
+
+void Renderer::fillGradient(const SDL_Rect& r, Color c, bool horizontal,
+                            int fromAlpha, int toAlpha)
+{
+    if (r.w <= 0 || r.h <= 0) return;
+    SDL_Texture* ramp = rampFor(horizontal, fromAlpha, toAlpha);
+    if (!ramp) {
+        // No texture to stretch, so a flat fill at the average rather than
+        // nothing at all.
+        Color flat = c;
+        flat.a = (Uint8)((fromAlpha + toAlpha) / 2);
+        fillRect(r, flat);
+        return;
+    }
+    SDL_SetTextureColorMod(ramp, c.r, c.g, c.b);
+    SDL_RenderCopy(sdl_, ramp, nullptr, &r);
+    SDL_SetTextureColorMod(ramp, 255, 255, 255);
 }
 
 void Renderer::fillRect(const SDL_Rect& r, Color c)
@@ -276,14 +395,70 @@ void Renderer::drawText(const std::string& text, int x, int y,
     CachedText* entry = acquire(text, size, c);
     if (!entry) return;
 
-    int drawX = x;
-    if      (align == Align::Center) drawX = x - entry->w / 2;
-    else if (align == Align::Right)  drawX = x - entry->w;
+    // The texture is cut at the pixel scale; the rect it lands in is not.
+    const int w = (int)(entry->w / pixelScale_ + 0.5f);
+    const int h = (int)(entry->h / pixelScale_ + 0.5f);
 
-    SDL_Rect dst = { drawX, y, entry->w, entry->h };
+    int drawX = x;
+    if      (align == Align::Center) drawX = x - w / 2;
+    else if (align == Align::Right)  drawX = x - w;
+
+    SDL_Rect dst = { drawX, y, w, h };
     // The texture may be larger than the text: see TextureFromSurface.
     const SDL_Rect src = { 0, 0, entry->w, entry->h };
     SDL_RenderCopy(sdl_, entry->texture, &src, &dst);
+}
+
+// Two strokes meeting at a point, as four triangles, with a disc at each end
+// and at the vertex so the corners are round like everything else here.
+// Geometry rather than a glyph: the same shape at any scale, and nothing the
+// font has to carry.
+void Renderer::drawChevron(const SDL_Rect& box, int thickness, Color c,
+                           bool pointRight, int count)
+{
+    if (count < 1) return;
+
+    const SDL_Color color{ c.r, c.g, c.b, c.a };
+    const float half = (float)thickness * 0.5f;
+    // Two of them overlap by a third, which is how a double arrow is drawn.
+    const float step  = (float)box.w * 0.34f;
+    const float width = (float)box.w - step * (float)(count - 1);
+
+    SDL_SetRenderDrawBlendMode(sdl_, SDL_BLENDMODE_BLEND);
+
+    for (int i = 0; i < count; ++i) {
+        const float left  = (float)box.x + step * (float)i;
+        const float open  = pointRight ? left + width * 0.18f
+                                       : left + width * 0.66f;
+        const float point = pointRight ? left + width * 0.66f
+                                       : left + width * 0.18f;
+        const float top    = (float)box.y + (float)box.h * 0.22f;
+        const float middle = (float)box.y + (float)box.h * 0.5f;
+        const float bottom = (float)box.y + (float)box.h * 0.78f;
+
+        const SDL_Vertex quads[8] = {
+            { { open,  top - half },    color, { 0, 0 } },
+            { { open,  top + half },    color, { 0, 0 } },
+            { { point, middle + half }, color, { 0, 0 } },
+            { { point, middle - half }, color, { 0, 0 } },
+
+            { { open,  bottom - half }, color, { 0, 0 } },
+            { { open,  bottom + half }, color, { 0, 0 } },
+            { { point, middle + half }, color, { 0, 0 } },
+            { { point, middle - half }, color, { 0, 0 } },
+        };
+        const int order[12] = { 0, 1, 2,  0, 2, 3,  4, 5, 6,  4, 6, 7 };
+        SDL_RenderGeometry(sdl_, nullptr, quads, 8, order, 12);
+
+        auto cap = [&](float x, float y) {
+            const SDL_Rect disc = { (int)(x - half), (int)(y - half),
+                                    thickness, thickness };
+            fillRoundedRect(disc, thickness / 2, c);
+        };
+        cap(open,  top);
+        cap(point, middle);
+        cap(open,  bottom);
+    }
 }
 
 bool Renderer::setIconFont(const std::string& path)
@@ -296,7 +471,7 @@ bool Renderer::setIconFont(const std::string& path)
 
     // Kenney's glyphs sit inside a square em box, so at the text's own pixel
     // size they come out visibly smaller than the words beside them.
-    if (!iconFont_.open(path, (PixelSizeFor(FontSize::Small) * 2))) {
+    if (!iconFont_.open(path, toPixels(PixelSizeFor(FontSize::Small) * 2))) {
         LOGF("[ui] no input glyphs from %s: %s", path.c_str(),
              TextFont::lastError());
         iconFontPath_.clear();
@@ -308,6 +483,72 @@ bool Renderer::setIconFont(const std::string& path)
 bool Renderer::hasIconFont() const
 {
     return iconFont_.valid();
+}
+
+bool Renderer::setUiIconFont(const std::string& path)
+{
+    if (path == uiIconFontPath_) return uiIconFont_.valid();
+
+    uiIconFont_.close();
+    uiIconFontPath_ = path;
+    if (path.empty()) return false;
+
+    if (!uiIconFont_.open(path, toPixels(kUiIconPixels))) {
+        LOGF("[ui] no interface icons from %s: %s", path.c_str(),
+             TextFont::lastError());
+        uiIconFontPath_.clear();
+        return false;
+    }
+    return true;
+}
+
+bool Renderer::hasUiIconFont() const { return uiIconFont_.valid(); }
+
+Renderer::CachedText* Renderer::acquireUiIcon(const std::string& utf8, Color c)
+{
+    if (utf8.empty() || !uiIconFont_.valid()) return nullptr;
+
+    const Uint32 packed = ((Uint32)c.r << 24) | ((Uint32)c.g << 16) |
+                          ((Uint32)c.b << 8)  | (Uint32)c.a;
+    const CacheKey key{ utf8, kUiIconCacheSlot, packed };
+
+    auto it = textCache_.find(key);
+    if (it != textCache_.end() && it->second.texture) {
+        it->second.lastUsedFrame = frame_;
+        return &it->second;
+    }
+
+    SDL_Surface* surf = uiIconFont_.render(utf8, c);
+    if (!surf) return nullptr;
+
+    CachedText entry;
+    entry.w = surf->w;
+    entry.h = surf->h;
+    entry.lastUsedFrame = frame_;
+    entry.texture = TextureFromSurface(sdl_, surf);
+    SDL_FreeSurface(surf);
+    if (!entry.texture) return nullptr;
+
+    return &textCache_.emplace(key, entry).first->second;
+}
+
+void Renderer::drawUiIcon(const std::string& utf8, const SDL_Rect& box, Color c)
+{
+    CachedText* entry = acquireUiIcon(utf8, c);
+    if (!entry || entry->w <= 0 || entry->h <= 0) return;
+
+    // Fitted, never stretched, and centered on whatever it was given.
+    const int side = (box.w < box.h ? box.w : box.h);
+    int w = side, h = side;
+    if (entry->w >= entry->h) {
+        h = (int)((double)side * entry->h / entry->w + 0.5);
+    } else {
+        w = (int)((double)side * entry->w / entry->h + 0.5);
+    }
+    const SDL_Rect dst = { box.x + (box.w - w) / 2, box.y + (box.h - h) / 2,
+                           w, h };
+    const SDL_Rect src = { 0, 0, entry->w, entry->h };
+    SDL_RenderCopy(sdl_, entry->texture, &src, &dst);
 }
 
 Renderer::CachedText* Renderer::acquireIcon(const std::string& utf8, Color c)
@@ -343,7 +584,8 @@ void Renderer::drawIcon(const std::string& utf8, int x, int y, Color c)
     CachedText* entry = acquireIcon(utf8, c);
     if (!entry) return;
 
-    SDL_Rect dst = { x, y, entry->w, entry->h };
+    SDL_Rect dst = { x, y, (int)(entry->w / pixelScale_ + 0.5f),
+                     (int)(entry->h / pixelScale_ + 0.5f) };
     const SDL_Rect src = { 0, 0, entry->w, entry->h };
     SDL_RenderCopy(sdl_, entry->texture, &src, &dst);
 }
@@ -351,14 +593,15 @@ void Renderer::drawIcon(const std::string& utf8, int x, int y, Color c)
 int Renderer::iconWidth(const std::string& utf8)
 {
     if (utf8.empty() || !iconFont_.valid()) return 0;
-    return iconFont_.measure(utf8);
+    return (int)(iconFont_.measure(utf8) / pixelScale_ + 0.5f);
 }
 
 int Renderer::iconHeight() const
 {
     if (!iconFont_.valid()) return 0;
     const int skip = iconFont_.lineSkip();
-    return skip > 0 ? skip : (PixelSizeFor(FontSize::Small) * 2);
+    if (skip <= 0) return PixelSizeFor(FontSize::Small) * 2;
+    return (int)(skip / pixelScale_ + 0.5f);
 }
 
 int Renderer::textWidth(const std::string& text, FontSize size)
@@ -366,14 +609,15 @@ int Renderer::textWidth(const std::string& text, FontSize size)
     if (text.empty()) return 0;
     const TextFont* font = fontFor(size);
     if (!font) return 0;
-    return font->measure(text);
+    return (int)(font->measure(text) / pixelScale_ + 0.5f);
 }
 
 int Renderer::lineHeight(FontSize size)
 {
     const TextFont* font = fontFor(size);
     const int skip = font ? font->lineSkip() : 0;
-    return skip > 0 ? skip : PixelSizeFor(size);
+    if (skip <= 0) return PixelSizeFor(size);
+    return (int)(skip / pixelScale_ + 0.5f);
 }
 
 int Renderer::drawTextClipped(const std::string& text, int x, int y,

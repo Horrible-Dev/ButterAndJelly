@@ -2,11 +2,13 @@
 
 // video_decoder_h264dec.cpp: H.264 through the Wii U's hardware decoder.
 //
-// The decode block reads main memory directly, so buffers must be aligned and
-// flushed before it runs and invalidated before the CPU reads them back.
+// The decode block reads main memory directly: buffers must be aligned and
+// flushed before it runs, and invalidated before the CPU reads them back.
 // Getting that wrong gives torn frames rather than an error.
 
 #include "core/video_decoder.h"
+
+#include "core/ts_demux.h"
 
 #include "core/log.h"
 
@@ -32,8 +34,16 @@ class H264HardwareDecoder final : public VideoDecoder {
 public:
     ~H264HardwareDecoder() override { close(); }
 
-    bool open(int maxWidth, int maxHeight, std::string& error) override
+    bool open(int streamType, int maxWidth, int maxHeight,
+              std::string& error) override
     {
+        // The console asks the server for H.264 and gets it. Anything else
+        // reaching a fixed function H.264 block means the server ignored the
+        // profile, and there is nothing useful to do with it here.
+        if (streamType != kStreamTypeH264 && streamType != 0) {
+            error = "The server sent a codec this console cannot decode";
+            return false;
+        }
         // High profile at level 4.1 covers everything Jellyfin will be asked
         // to produce, and the probe on real hardware accepted it up to 1080p.
         constexpr int32_t kProfile = 100;   // High
@@ -226,10 +236,8 @@ private:
         const uint8_t* base = static_cast<const uint8_t*>(result.framebuffer);
 
         // Borrowed: the decoder reuses this buffer on the next Execute.
-        //
         // Chroma starts after the coded luma rows, not the visible ones, or
-        // any stream whose height is not a multiple of 16 gets a band of
-        // luma across the top.
+        // a height that is not a multiple of 16 bands luma across the top.
         Nv12View view;
         view.luma   = base + (size_t)stride * result.cropTop;
         view.chroma = base + (size_t)stride * codedHeight

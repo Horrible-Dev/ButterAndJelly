@@ -2,9 +2,8 @@
 
 // Threads, mutexes and condition variables, one API for every platform.
 //
-// Shaped like std::thread, minus what nothing here uses: no timed waits, no
-// shared mutexes, no futures. Both Xboxes fall back to SDL, whose libc++ is
-// built without a thread backend.
+// Shaped like std::thread, minus timed waits, shared mutexes and futures.
+// Both Xboxes fall back to SDL: their libc++ has no thread backend.
 
 #pragma once
 
@@ -125,9 +124,8 @@ private:
 #endif
 
 public:
-    // The predicate form, which is the only one this codebase uses. Written
-    // here rather than forwarded so both backends get the same loop: a
-    // condition variable may wake spuriously on either.
+    // Written here rather than forwarded, so both backends get the same
+    // loop: either may wake spuriously.
     template <class Predicate>
     void wait(Lock& lock, Predicate stop)
     {

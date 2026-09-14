@@ -12,6 +12,24 @@
 
 namespace bj {
 
+// The other direction, hand rolled for the same reason ToString is: the
+// 2003 CRT behind the Xbox's libcxx has neither atoll nor a usable atoi
+// through <cstdlib>. Leading digits only, which is all any caller here
+// wants: an id, a year, a count.
+inline long long ParseDigits(const char* text)
+{
+    long long value = 0;
+    for (const char* p = text; p && *p >= '0' && *p <= '9'; ++p) {
+        value = value * 10 + (*p - '0');
+    }
+    return value;
+}
+
+inline long long ParseDigits(const std::string& text)
+{
+    return ParseDigits(text.c_str());
+}
+
 inline std::string ToString(unsigned long long value)
 {
     char buf[24];

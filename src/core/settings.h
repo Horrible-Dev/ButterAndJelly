@@ -9,17 +9,17 @@
 
 #include <string>
 
+#include "core/features.h"
+
 struct Settings {
     // Which screens the app draws to. Only the Wii U has more than one.
     enum class Display { TvAndGamepad, TvOnly, GamepadOnly };
 
     Display display = Display::TvAndGamepad;
 
-    // How playback is asked for. 0 means direct: the server sends what it
-    // has and nothing is re-encoded. Any other value is a height to transcode
-    // down to. Each console clamps this to what it can decode, and one that
-    // cannot decode the source has no direct option at all.
-    int playbackHeight = 720;
+    // 0 is direct: nothing is re-encoded. Anything else is a height to
+    // transcode down to, clamped per console to what it can decode.
+    int playbackHeight = BJ_DEFAULT_PLAYBACK_HEIGHT;
 
     // kbit/s, or 0 to let the height decide.
     int videoBitrate = 0;
@@ -34,15 +34,29 @@ struct Settings {
     // Audio bitrate in kbit/s, for the transcoded case.
     int audioBitrate = 192;
 
+    // A film carries on with the screen off, sound only.
+    bool videoAudioWhenLocked = false;
+
     // Keeps the per frame timing out of the log unless it is wanted.
     bool diagnostics = false;
 
-    // Stops the client looking for Seerr beside Jellyfin.
-    bool requestServerElsewhere = false;
+    // Automatic finds Seerr beside Jellyfin. Paired is the same account at
+    // an address given by hand, for a reverse proxy. Manual is a separate
+    // Seerr account.
+    enum class RequestSetup { Automatic, Paired, Manual };
+    RequestSetup requestSetup = RequestSetup::Automatic;
 
-    // Where the window was last left. Zero until one is stored.
+    // Whether anything but Automatic is in force, which is the question most
+    // of the client actually asks.
+    bool requestServerByHand() const {
+        return requestSetup != RequestSetup::Automatic;
+    }
+
+    // Where the window was last left, size and corner. Zero until stored.
     int windowWidth  = 0;
     int windowHeight = 0;
+    int windowX      = 0;
+    int windowY      = 0;
     bool fullscreen  = false;
 
 

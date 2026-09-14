@@ -2,10 +2,9 @@
 
 // platform_wiiu.cpp: Cafe OS host services.
 //
-// Assets are read from the mounted bundle (/vol/content) so a .wuhb stays
-// self-contained. Anything we write goes to a plain folder on the SD card
-// instead of the bundle's save area, so the user can pull the log or clear
-// the art cache by putting the card in a PC.
+// Assets come from the mounted bundle so a .wuhb stays self-contained.
+// Writes go to a plain SD card folder rather than the save area, so the log
+// and the art cache can be reached from a PC.
 
 #include "core/platform.h"
 
@@ -107,8 +106,23 @@ uint64_t NowMs()
     return (uint64_t)OSTicksToMilliseconds(OSGetSystemTime());
 }
 
+void SetOrientation(Orientation) {}   // one screen, fixed
+
+// Nothing outside the app to tell, and nowhere for it to keep playing.
+void NowPlaying(const std::string&, const std::string&, const std::string&,
+                double, const std::string&) {}
+void PlaybackState(bool, double) {}
+void PlaybackStopped() {}
+Transport TakeTransport() { return Transport::None; }
+double TakeSeekRequest() { return -1.0; }
+void SetImmersive(bool) {}   // already the whole screen
+
 void LogVideoCapabilities()
 {
+    // Thirty color conversions of a 1280x694 frame is a noticeable part of
+    // this console's boot, and all it produces is log lines.
+    if (!Log::Verbose()) return;
+
     // Ask the decoder how much memory each profile and size would need.
     // A failure here is the cheapest possible way to find out that a stream
     // shape is not decodable, long before trying to play one.
@@ -126,9 +140,9 @@ void LogVideoCapabilities()
         const H264Error err = H264DECMemoryRequirement(p.profile, p.level,
                                                        p.width, p.height, &needed);
         if (err == H264_ERROR_OK) {
-            LOGF("[video] %s: ok, needs %u KB", p.label, needed / 1024);
+            LOGV("[video] %s: ok, needs %u KB", p.label, needed / 1024);
         } else {
-            LOGF("[video] %s: rejected (error 0x%X)", p.label, (unsigned)err);
+            LOGV("[video] %s: rejected (error 0x%X)", p.label, (unsigned)err);
         }
     }
 
@@ -156,11 +170,13 @@ void LogVideoCapabilities()
             }
             const double perFrame = (double)(NowMs() - start) / kRuns;
             // 23.976fps leaves 41.7ms per frame for everything, not just this.
-            LOGF("[video] convert %dx%d on %d thread(s): %s ms/frame (budget 41.7)",
+            LOGV("[video] convert %dx%d on %d thread(s): %s ms/frame (budget 41.7)",
                  width, height, threads, bj::ToString(perFrame, 1).c_str());
         }
     }
 }
+
+const char* NetworkFault() { return ""; }
 
 uint32_t LocalIPv4()
 {

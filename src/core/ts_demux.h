@@ -8,6 +8,8 @@
 #pragma once
 
 #include <cstdint>
+
+#include "core/features.h"
 #include <functional>
 #include <vector>
 
@@ -18,6 +20,7 @@ enum : uint8_t {
     kStreamTypeAac        = 0x0F,
     kStreamTypeMpeg4Part2 = 0x10,
     kStreamTypeH264       = 0x1B,
+    kStreamTypeHevc       = 0x24,
     kStreamTypeAc3        = 0x81,
 };
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env sh
-# Build Darwin Butter and Jelly as a double-clickable .app.
+# Build Butter and Jelly as a double-clickable .app.
 #
 #   scripts/package-macos.sh
 #
@@ -11,8 +11,8 @@ set -e
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
 
-VERSION=$(sed -n 's/.*kAppVersion *= *"\([^"]*\)".*/\1/p' src/core/platform.h)
-APP="$ROOT/dist/Darwin Butter and Jelly.app"
+VERSION=$(sed -n 's/^#define BJ_APP_VERSION *"\([^"]*\)".*/\1/p' src/core/platform.h)
+APP="$ROOT/dist/Butter and Jelly.app"
 
 command -v cmake >/dev/null || { echo "cmake is needed." >&2; exit 1; }
 command -v ninja >/dev/null || { echo "ninja is needed." >&2; exit 1; }
@@ -41,7 +41,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 <plist version="1.0">
 <dict>
   <key>CFBundleName</key>              <string>Butter and Jelly</string>
-  <key>CFBundleDisplayName</key>       <string>Darwin Butter and Jelly</string>
+  <key>CFBundleDisplayName</key>       <string>Butter and Jelly</string>
   <key>CFBundleIdentifier</key>        <string>com.mikeweekley.butterandjelly</string>
   <key>CFBundleVersion</key>           <string>$VERSION</string>
   <key>CFBundleShortVersionString</key><string>$VERSION</string>

@@ -1,17 +1,16 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 // What this build offers. macOS is the whole client; a console turns off
-// only what its hardware cannot do.
+// what its hardware cannot do.
 
 #pragma once
 
-// Which audio codecs to ask the server for, in preference order. The
-// original Xbox spends its budget on video, so MP3 through minimp3.
+// Audio codecs to ask the server for, in preference order.
 #if defined(_XBOX) && !defined(_XENON)
   #define BJ_AUDIO_CODECS "mp3"
   #define BJ_AUDIO_AAC 0
 #elif defined(__WIIU__)
-  // mpg123 only; devkitPro ships no AAC decoder for this target.
+  // devkitPro ships no AAC decoder for this target.
   #define BJ_AUDIO_CODECS "mp3"
   #define BJ_AUDIO_AAC 0
 #elif defined(_XENON)
@@ -26,16 +25,29 @@
 
 inline constexpr const char* kAudioCodecs = BJ_AUDIO_CODECS;
 
+// Containers a music track can arrive in untouched. Elementary streams
+// only: these decoders find frame boundaries themselves and parse no
+// container. Not "aac", which the server reads as AAC in an MP4 wrapper,
+// with no ADTS headers to find.
+#define BJ_AUDIO_CONTAINERS "mp3"
+
 // The player only demuxes MPEG-TS; anything else goes through the server.
 #define BJ_DIRECT_PLAY_CONTAINERS "ts"
-#define BJ_VIDEO_CODECS           "h264"
 
-// The original Xbox is targeted at a stock 64MB machine, not an upgraded one.
-// Roughly: 8MB of decoded frames, 2MB of artwork, and what the video textures
-// and the XDK take, which leaves room on the machine most people have.
+// What to tell the server this build decodes. Getting it wrong is the
+// difference between the server copying a stream and re-encoding it.
+#if defined(_XBOX) || defined(__WIIU__)
+  #define BJ_VIDEO_HEVC   0
+  #define BJ_VIDEO_CODECS "h264"
+#else
+  #define BJ_VIDEO_HEVC   1
+  #define BJ_VIDEO_CODECS "h264,hevc"
+#endif
+
+// The original Xbox targets a stock 64MB machine: roughly 8MB of decoded
+// frames, 2MB of artwork, and what the textures and the XDK take.
 
 #if defined(_XBOX) && !defined(_XENON)
-  // 733MHz Pentium III, 64MB shared with the GPU.
   #define BJ_MAX_VIDEO_HEIGHT   480
   // Without a width cap a wide source comes back as 884x480.
   #define BJ_MAX_VIDEO_WIDTH    640
@@ -49,8 +61,7 @@ inline constexpr const char* kAudioCodecs = BJ_AUDIO_CODECS;
   // 154 pads to a 256x256 texture. 342 would pad to 512x1024, which is 2MB
   // of a 64MB machine for one poster.
   #define BJ_POSTER_WIDTH       154
-  // 64MB shared with the GPU. A tile is drawn at 207x310 on a 720p output,
-  // which pads to a 512KB texture; capped here it is 128KB.
+  // A tile drawn at 207x310 pads to a 512KB texture; capped, 128KB.
   #define BJ_ART_MAX_WIDTH      128
   #define BJ_ART_TEXTURES       16
   #define BJ_ART_IN_FLIGHT      2
@@ -102,7 +113,76 @@ inline constexpr const char* kAudioCodecs = BJ_AUDIO_CODECS;
   #define BJ_FRAME_QUEUE_MB     20
 #endif
 
-// A request carries only an id, so every entry costs a lookup.
+// The most to ask a server for, in bits per second. A ceiling where there
+// need not be one makes the server re-encode what would have remuxed.
+#if defined(_XBOX) && !defined(_XENON)
+  #define BJ_MAX_BITRATE 2500000
+#elif defined(_XENON)
+  #define BJ_MAX_BITRATE 5000000
+#elif defined(__WIIU__)
+  #define BJ_MAX_BITRATE 5000000
+#else
+  #define BJ_MAX_BITRATE 0        // no ceiling
+#endif
+
+// Both Xboxes go through plain sockets with no TLS library behind them.
+#if defined(_XBOX)
+  #define BJ_HAS_TLS 0
+#else
+  #define BJ_HAS_TLS 1
+#endif
+
+// Whether there is somewhere to send a link.
+#if defined(__ANDROID__) || defined(__APPLE__)
+  #define BJ_HAS_BROWSER 1
+#else
+  #define BJ_HAS_BROWSER 0
+#endif
+
+// Whether there is a clipboard. The console SDL builds do not export the
+// calls at all, so this is decided at compile time.
+#if defined(_XBOX) || defined(__WIIU__)
+  #define BJ_HAS_CLIPBOARD 0
+#else
+  #define BJ_HAS_CLIPBOARD 1
+#endif
+
+// Whether this machine can say where a title is streaming and send the
+// viewer there. Needs a link target and apps to hand it to.
+#if defined(__ANDROID__) || defined(__APPLE__)
+  #define BJ_HAS_SERVICES 1
+#else
+  #define BJ_HAS_SERVICES 0
+#endif
+
+// Held in the hand: no buttons of its own, a screen measured in inches, and
+// a keyboard behind a system call.
+#if defined(__ANDROID__)
+  #define BJ_HANDHELD 1
+#else
+  #define BJ_HANDHELD 0
+#endif
+
+// The Quality setting's starting point, not a ceiling.
+#if defined(_XBOX) && !defined(_XENON)
+  #define BJ_DEFAULT_PLAYBACK_HEIGHT 480
+#elif defined(_XENON)
+  #define BJ_DEFAULT_PLAYBACK_HEIGHT 720
+#elif defined(__WIIU__)
+  // 720p does not fit the frame budget once color conversion runs on the CPU.
+  #define BJ_DEFAULT_PLAYBACK_HEIGHT 480
+#else
+  #define BJ_DEFAULT_PLAYBACK_HEIGHT 0
+#endif
+
+// What the decoder reserves working memory for.
+#if defined(_XBOX) || defined(__WIIU__)
+  #define BJ_DECODE_MAX_WIDTH   1920
+  #define BJ_DECODE_MAX_HEIGHT  1080
+#else
+  #define BJ_DECODE_MAX_WIDTH   3840
+  #define BJ_DECODE_MAX_HEIGHT  2160
+#endif
 
 // Formats the server can hand over as a file rather than burn in.
 #define BJ_SUBTITLE_FORMATS "vtt,srt,subrip,ass,ssa"

@@ -7,14 +7,25 @@
 
 #include "core/features.h"
 
-// libavcodec where it can decode more than MP3, mpg123 where it is packaged,
-// minimp3 on the consoles that have neither. Exactly one is compiled.
-#if BJ_AUDIO_AAC
-  #define BJ_AUDIO_MPG123 0
+// MediaCodec on Android, libavcodec where it can decode more than MP3, mpg123
+// where it is packaged, minimp3 on the consoles that have neither. Exactly one
+// is compiled.
+#if defined(__ANDROID__)
+  #define BJ_AUDIO_MEDIACODEC 1
+  #define BJ_AUDIO_FFMPEG     0
+  #define BJ_AUDIO_MPG123     0
+#elif BJ_AUDIO_AAC
+  #define BJ_AUDIO_MEDIACODEC 0
+  #define BJ_AUDIO_FFMPEG     1
+  #define BJ_AUDIO_MPG123     0
 #elif defined(_XBOX)
-  #define BJ_AUDIO_MPG123 0
+  #define BJ_AUDIO_MEDIACODEC 0
+  #define BJ_AUDIO_FFMPEG     0
+  #define BJ_AUDIO_MPG123     0
 #else
-  #define BJ_AUDIO_MPG123 1
+  #define BJ_AUDIO_MEDIACODEC 0
+  #define BJ_AUDIO_FFMPEG     0
+  #define BJ_AUDIO_MPG123     1
 #endif
 
 #include <cstdint>
@@ -51,6 +62,17 @@ public:
     bool formatKnown() const { return sampleRate_ > 0; }
 
 private:
+#if BJ_AUDIO_MEDIACODEC
+    // MediaCodec is configured from the first frame header rather than up
+    // front, because the stream is what says how many channels there are.
+    bool start(int sampleRate, int channels, int objectType, int rateIndex);
+    void drain(const PcmFn& onPcm);
+    // A tag at the head of the file, counted down across reads.
+    size_t skipBytes_     = 0;
+    bool   taggedChecked_ = false;
+    bool   complained_    = false;
+#endif
+
     // A plain member, not a thread_local static. elf2rpl cannot process the
     // TLS relocations that thread_local generates and fails the whole link
     // with "Unsupported relocation type 72", so thread-local storage is off

@@ -2,9 +2,9 @@
 
 // Video playback.
 //
-// A background thread pulls HLS segments, demuxes them, and decodes into a
-// bounded frame queue. The main thread draws whichever frame is due. Audio
-// runs on its own thread and its timestamps are the playback clock.
+// A background thread pulls HLS segments, demuxes and decodes into a bounded
+// frame queue. The main thread draws whichever frame is due. Audio runs on
+// its own thread and its timestamps are the playback clock.
 
 #pragma once
 
@@ -40,13 +40,20 @@ public:
     Player(const Player&) = delete;
     Player& operator=(const Player&) = delete;
 
-    // Starts streaming `itemId`. Returns immediately; watch state().
-    // startSeconds picks the segment to begin from. Seeking works by
-    // starting at a different point in the same playlist rather than asking
-    // the server for a stream that begins elsewhere.
-    // Plays a master playlist directly, for services that build their own.
+    // Returns immediately; watch state(). Seeking starts at a different
+    // point in the same playlist rather than asking for a new stream.
     bool openUrl(const std::string& masterUrl, double startSeconds,
                  std::string& error);
+
+    // Music. No demuxer and no video: the bytes go straight at the decoder.
+    bool openAudio(JellyfinClient& client, const std::string& itemId,
+                   double durationSeconds, std::string& error);
+    bool audioOnly() const { return audioOnly_; }
+
+    // By byte range rather than a new transcode. Does nothing when the
+    // length is unknown.
+    void seekAudio(double seconds);
+    bool audioSeekable() const;
 
     bool open(JellyfinClient& client, const std::string& itemId,
               int maxHeight, double startSeconds, std::string& error);
@@ -70,6 +77,10 @@ public:
     // Main thread. Fills `out` with the frame that should be on screen and
     // returns true when it differs from the last one handed over.
     bool nextFrame(Nv12Frame& out);
+
+    // Frames are thrown away rather than queued: the queue is bounded and a
+    // full one stops the demuxer, taking the sound with it.
+    void setVideoWanted(bool wanted) { videoWanted_ = wanted; }
 
     void setPaused(bool paused);
     bool paused() const { return paused_.load(); }
@@ -99,6 +110,11 @@ private:
     // segments between them, so a stalled fetch does not empty the queue.
     void resetForOpen(double startSeconds);
     void downloadUrlThread(std::string masterUrl, double startSeconds);
+    void audioThread(std::string url);
+    // One pass of the fetch, from a byte offset. Returns false when it was
+    // cut short to move somewhere else in the track.
+    bool audioFetch(const std::string& url, long long from);
+    bool seekPending() const;
     void streamFrom(const std::string& masterUrl, double startSeconds);
     void downloadThread(JellyfinClient* client, std::string itemId, int maxHeight,
                         double startSeconds,
@@ -107,6 +123,14 @@ private:
     void pushFrame(const Nv12View& view);
     void setFailed(const std::string& message);
 
+    std::atomic<bool>  audioOnly_{ false };
+    std::atomic<bool>  videoWanted_{ true };
+    // Guarded by audioMutex_, not atomic: the Wii U is 32-bit PowerPC and an
+    // eight byte atomic wants a libatomic devkitPPC does not ship.
+    double    audioBase_       = 0.0;
+    double    audioSeekTo_     = -1.0;
+    long long audioTotalBytes_ = 0;
+    double    audioDuration_   = 0.0;
     std::atomic<State> state_{ State::Idle };
     std::atomic<bool>  paused_{ false };
     std::atomic<bool>  stopping_{ false };
@@ -114,9 +138,8 @@ private:
     std::atomic<int>   decodeMs_{ 0 };
     std::atomic<int>   decodeFrames_{ 0 };
     std::atomic<int>   dropped_{ 0 };
-    // Presentation timing depends entirely on frame timestamps being present
-    // and ascending. The console's decoder carries them through a double, so
-    // whether they survive is worth knowing rather than assuming.
+    // Timing depends on timestamps being present and ascending. The console
+    // decoder carries them through a double, so it is worth counting.
     std::atomic<int>   ptsMissing_{ 0 };
     std::atomic<int>   ptsBackwards_{ 0 };
     std::atomic<int>   reordered_{ 0 };
@@ -160,16 +183,13 @@ private:
     int64_t  pausedAtMs_   = -1;
     uint64_t pausedTotalMs_ = 0;
 
-    // Audio doubles as the clock. A wall clock drifts against the sound
-    // card, which shows up as lip sync error after a couple of minutes;
-    // asking the device what it has actually played cannot drift from what
-    // the viewer hears.
+    // Audio doubles as the clock: a wall clock drifts against the sound card
+    // and shows up as lip sync error within minutes.
     Mp3Decoder  audioDecoder_;
     AudioOutput audio_;
-    bj::Mutex  audioMutex_;
-    // Guarded by audioMutex_ rather than atomic: this is a 32-bit PowerPC
-    // and it has no 64-bit atomics, so std::atomic<int64_t> does not link.
-    // The companion flag is a plain bool atomic, which does.
+    mutable bj::Mutex  audioMutex_;
+    // Guarded by audioMutex_: 32-bit PowerPC has no 64-bit atomics, so
+    // std::atomic<int64_t> does not link. The bool beside it does.
     int64_t              audioStartPts_ = -1;
     std::atomic<bool>    audioClockReady_{ false };
     bool                 tablesReported_ = false;

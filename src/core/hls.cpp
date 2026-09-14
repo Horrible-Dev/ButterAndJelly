@@ -103,7 +103,16 @@ bool HlsPlaylist::load(const std::string& masterUrl, std::string& error)
 
     HttpResponse master = Http::Get(masterUrl);
     if (!master.ok()) {
-        error = master.error.empty() ? "the server refused the playlist" : master.error;
+        if (!master.error.empty()) {
+            error = master.error;
+        } else {
+            error = "the server refused the playlist (" +
+                    bj::ToString((long long)master.status) + ")";
+        }
+        // The server usually says why in the body, and without it a report of
+        // this is just the word "refused".
+        LOGF("[hls] playlist refused %ld: %s", (long)master.status,
+             master.body.empty() ? "(no body)" : master.body.c_str());
         return false;
     }
 

@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "ui/app.h"
 
+#include "ui/icons.h"
+
 #include "core/http.h"
 #include "core/log.h"
 #include "core/platform.h"
+#include "core/profile.h"
 #include "ui/image_load.h"
 #include "core/text.h"
 
@@ -11,13 +14,27 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 
 namespace {
 
-constexpr int kSidebarWidth = 300;
+constexpr int kSidebarWidthMax = 300;
+constexpr int kSidebarDrawerMax = 420;
+// How far in from the left edge a drag counts as reaching for the drawer.
+constexpr int kEdgeSwipePx = 28;
+constexpr int kSidebarWidthMin = 190;
 constexpr int kTopBarHeight = 74;
 constexpr int kHintBarHeight = 56;
 constexpr int kGridColumns  = 4;
+// Each shelf is a request, so this caps how many a home screen costs.
+constexpr int kHomeShelfMax   = 4;
+constexpr int kHomeShelfItems = 12;
+// The strip at the foot of the sidebar that says what is playing.
+constexpr int kMiniPlayerHeight = 88;
+
+// Past any row number a home screen could use.
+constexpr int kShelfCast    = 9001;
+constexpr int kShelfSimilar = 9002;
 
 // How a decoded frame reaches the screen. _XENON first: _XBOX is both Xboxes.
 #if defined(_XENON)
@@ -77,8 +94,7 @@ constexpr int kQualityStepCount =
     (int)(sizeof(kQualitySteps) / sizeof(kQualitySteps[0]));
 
 
-// What the bitrate rows step through, in kbit/s. 0 is the automatic choice,
-// which follows the height.
+// kbit/s. 0 follows the height.
 constexpr int kVideoBitrateSteps[] = { 0, 1500, 2500, 4000, 8000, 16000 };
 constexpr int kVideoBitrateStepCount =
     (int)(sizeof(kVideoBitrateSteps) / sizeof(kVideoBitrateSteps[0]));
@@ -146,6 +162,8 @@ const char* MediaKindLabel(const JfItem& item)
 // Quick Connect codes are short-lived; give up rather than poll forever.
 constexpr uint64_t kSignInWindowMs = 5 * 60 * 1000;
 constexpr uint64_t kPollIntervalMs = 2000;
+// Quiet time before a search goes out.
+constexpr uint64_t kSearchQuietMs = 300;
 
 // The consoles have one controller and no keyboard, so their hint labels are
 // fixed at compile time.
@@ -154,6 +172,26 @@ constexpr bool kFixedInputScheme = true;
 #else
 constexpr bool kFixedInputScheme = false;
 #endif
+
+// The page color at a given opacity, for laying over artwork.
+inline Color ShadeOf(int alpha)
+{
+    Color c = Palette::Background;
+    c.a = (Uint8)alpha;
+    return c;
+}
+
+// The corner every panel, tile and button in this UI is rounded by.
+constexpr int kButtonRadius = 8;
+
+// One row of the playlist under the Now Playing transport.
+constexpr int kQueueRowHeight = 44;
+
+// One track, and the cover and buttons above the first of them.
+constexpr int kTrackRowHeight  = 54;
+// Follows the cover size in drawAlbumHeader.
+constexpr int kTrackHeaderSize     = 196;
+constexpr int kTrackHeaderSizeWide = 256;
 
 // Title, two label lines and the gap to the next row.
 constexpr int kHomeRowChrome = 90;
@@ -185,13 +223,26 @@ constexpr int kRequestFilterCount =
     (int)(sizeof(kRequestFilters) / sizeof(kRequestFilters[0]));
 
 
-// Stills want 16:9 and posters 2:3. A mixed row follows the stills.
-bool RowHasEpisodes(const HomeRow& row)
+enum class RowShape { Poster, Wide, Square };
+
+RowShape ShapeOf(const HomeRow& row)
 {
+    bool albums = !row.items.empty();
     for (const JfItem& item : row.items) {
-        if (item.type == "Episode") return true;
+        if (item.type == "Episode") return RowShape::Wide;
+        if (item.type != "MusicAlbum") albums = false;
     }
-    return false;
+    return albums ? RowShape::Square : RowShape::Poster;
+}
+
+int RowTileHeight(const HomeRow& row, int tileWidth)
+{
+    switch (ShapeOf(row)) {
+        case RowShape::Wide:   return (tileWidth * 9) / 16;
+        case RowShape::Square: return tileWidth;
+        case RowShape::Poster:
+        default:               return (tileWidth * 3) / 2;
+    }
 }
 
 std::string YearText(int year)
@@ -215,47 +266,121 @@ std::string RuntimeText(int seconds)
     return buf;
 }
 
-// Servers listed in DataDir()/server.txt, one base URL per line, for when
-// broadcast does not reach.
-std::vector<JfServer> ReadServerOverrides()
+
+// Nothing here comes from the availability data: JustWatch's terms want
+// their own link used, so this opens the service's search instead.
+std::string ServiceSearchUrl(const WatchProvider& provider,
+                             const std::string& title)
 {
-    std::vector<JfServer> out;
+    const std::string q = Http::UrlEncode(title);
 
-    // Beside the settings first, then beside the executable. The 360's data
-    // directory is a cache device the debug bridge cannot write to.
-    const std::string candidates[] = {
-        Platform::DataDir()  + "/server.txt",
-        Platform::AssetDir() + "/server.txt",
-    };
-
-    FILE* fp = nullptr;
-    for (const std::string& candidate : candidates) {
-        fp = std::fopen(Platform::NativePath(candidate).c_str(), "r");
-        if (fp) break;
+    // By id: the names are close enough to trip over.
+    switch (provider.id) {
+        case 8: case 175: case 1796:            // Netflix, Kids, with ads
+            return "https://www.netflix.com/search?q=" + q;
+        case 9: case 10: case 613:              // Prime Video, the shop, ads
+            return "https://www.amazon.com/s?k=" + q + "&i=instant-video";
+        case 15:  return "https://www.hulu.com/search?q=" + q;
+        case 337: case 508:                     // Disney Plus, DisneyNOW
+            return "https://www.disneyplus.com/search?q=" + q;
+        case 2: case 350:                       // Apple TV store and channel
+            return "https://tv.apple.com/search?term=" + q;
+        case 1899: case 384:                    // Max, and HBO Max before it
+            return "https://play.max.com/search?q=" + q;
+        case 531: case 2303: case 2616:         // Paramount Plus, both tiers
+            return "https://www.paramountplus.com/search/" + q;
+        case 386: case 387:                     // Peacock
+            return "https://www.peacocktv.com/search?q=" + q;
+        case 283: return "https://www.crunchyroll.com/search?q=" + q;
+        case 257: return "https://www.fubo.tv/welcome/search?q=" + q;
+        case 2383: return "https://www.philo.com/search/" + q;
+        case 73:  return "https://tubitv.com/search/" + q;
+        case 300: return "https://pluto.tv/en/search/details?query=" + q;
+        case 192: case 188: case 235: case 2528:   // YouTube and its tiers
+            return "https://www.youtube.com/results?search_query=" + q;
+        case 3:   return "https://play.google.com/store/search?q=" + q +
+                         "&c=movies";
+        case 7: case 332: case 60:              // Fandango at Home, and free
+            return "https://www.fandangoathome.com/search?q=" + q;
+        case 191: return "https://www.kanopy.com/en/search?query=" + q;
+        case 212: return "https://www.hoopladigital.com/search?q=" + q +
+                         "&kind=MOVIE";
+        case 538: return "https://watch.plex.tv/search?q=" + q;
+        case 11:  return "https://mubi.com/en/search/films?query=" + q;
+        case 526: case 80:                      // AMC Plus, AMC
+            return "https://www.amcplus.com/search?q=" + q;
+        case 99:  return "https://www.shudder.com/search?q=" + q;
+        case 151: return "https://www.britbox.com/us/search/" + q;
+        case 43:  return "https://www.starz.com/us/en/search?q=" + q;
+        case 1957: return "https://www.cineverse.com/search?q=" + q;
+        case 2409: return "https://fawesome.tv/search?q=" + q;
+        default:  break;
     }
-    if (!fp) return out;
+    // Caller falls back to the JustWatch page rather than guess a URL.
+    return "";
+}
 
-    char line[512];
-    while (std::fgets(line, sizeof(line), fp)) {
-        std::string url(line);
-        while (!url.empty() && (url.back() == '\n' || url.back() == '\r' ||
-                                url.back() == ' '  || url.back() == '\t')) {
-            url.pop_back();
-        }
-        while (!url.empty() && (url.front() == ' ' || url.front() == '\t')) {
-            url.erase(url.begin());
-        }
-        if (url.empty() || url[0] == '#') continue;
-        if (url.find("://") == std::string::npos) url = "http://" + url;
 
-        JfServer srv;
-        srv.address = url;
-        srv.name    = "Saved server";
-        out.push_back(srv);
+// A caret walks characters, not bytes: a continuation byte is the middle of
+// a letter and stopping there splits it.
+size_t Utf8Prev(const std::string& text, size_t at)
+{
+    if (at == 0) return 0;
+    --at;
+    while (at > 0 && ((unsigned char)text[at] & 0xC0) == 0x80) --at;
+    return at;
+}
+
+size_t Utf8Next(const std::string& text, size_t at)
+{
+    if (at >= text.size()) return text.size();
+    ++at;
+    while (at < text.size() && ((unsigned char)text[at] & 0xC0) == 0x80) ++at;
+    return at;
+}
+
+// Derived from the id, so a record keeps its color between draws.
+Color TintFor(const std::string& seed)
+{
+    uint32_t hash = 2166136261u;
+    for (char ch : seed) {
+        hash ^= (uint8_t)ch;
+        hash *= 16777619u;
     }
-    std::fclose(fp);
+    // Dark and desaturated: this sits behind white text.
+    const Uint8 r = (Uint8)(40 + (hash & 0x3F));
+    const Uint8 g = (Uint8)(40 + ((hash >> 8) & 0x3F));
+    const Uint8 b = (Uint8)(56 + ((hash >> 16) & 0x3F));
+    return Color{ r, g, b };
+}
+
+std::string InitialsOf(const std::string& name)
+{
+    std::string out;
+    bool atStart = true;
+    for (char ch : name) {
+        if (ch == ' ' || ch == '-' || ch == '_') { atStart = true; continue; }
+        // Skip anything not plain ASCII: one byte of a UTF-8 sequence drawn
+        // on its own is a broken glyph.
+        if (atStart && (unsigned char)ch < 0x80) {
+            out += (char)((ch >= 'a' && ch <= 'z') ? ch - 'a' + 'A' : ch);
+            if (out.size() >= 2) break;
+        }
+        atStart = false;
+    }
     return out;
 }
+
+// A track, wherever it came from: an album, a playlist or a search.
+bool IsTrack(const JfItem& item)
+{
+    return item.type == "Audio" || item.type == "MusicVideo";
+}
+
+// Indexed by the sidebar entry's mode.
+const char* const kMusicSections[] = { "Albums", "Artists", "Genres",
+                                       "Playlists", "Songs" };
+constexpr int kMusicSectionCount = 5;
 
 // Music libraries open on albums rather than every track.
 std::string DefaultItemTypesFor(const std::string& collectionType)
@@ -293,12 +418,18 @@ bool App::init(SDL_Window* window, SDL_Renderer* renderer)
     // Optional: the service tabs only appear when this finds a server.
     seerr_.loadConfig();
     applyStreamPrefs();
+    Log::SetVerbose(settings_.diagnostics);
 
-    loadBarIcons();
+    loadIcons();
 
-    // Input glyphs are optional: the hint bar falls back to words.
-    if (render_.setIconFont(fontDir_ + "/" + HintFontFile(inputScheme_))) {
-        LOGF("[ui] input glyphs: %s", HintFontFile(inputScheme_));
+    if (!render_.setUiIconFont(fontDir_ + "/MaterialIcons-Regular.ttf")) {
+        LOGF("[ui] no interface icon font; buttons fall back to their words");
+    }
+
+    // Optional: the hint bar falls back to words.
+    if (!SchemeIsTouch(inputScheme_) &&
+        render_.setIconFont(fontDir_ + "/" + HintFontFile(inputScheme_))) {
+        LOGV("[ui] input glyphs: %s", HintFontFile(inputScheme_));
     }
 
     art_ = std::unique_ptr<ArtCache>(new ArtCache(renderer, client_, pool_));
@@ -311,13 +442,14 @@ bool App::init(SDL_Window* window, SDL_Renderer* renderer)
     const std::string shaderPath = Platform::FileExists(overrideShader)
                                  ? overrideShader
                                  : Platform::AssetDir() + "/shaders/nv12.gsh";
-    LOGF("[gx2] shader: %s", shaderPath.c_str());
+    LOGV("[gx2] shader: %s", shaderPath.c_str());
     gx2Ready_ = gx2Video_.init(shaderPath, gx2Error);
     if (!gx2Ready_) LOGF("[gx2] unavailable, using the CPU path: %s", gx2Error.c_str());
 #endif
 
     updateLayoutSize();
-    LOGF("[ui] drawing at %dx%d", logicalW_, logicalH_);
+    LOGF("[ui] drawing at %dx%d, %s pixels per unit", logicalW_, logicalH_,
+         bj::ToString(render_.pixelScale(), 2).c_str());
 
     startup();
     return true;
@@ -391,25 +523,37 @@ void App::saveScreenshot()
 #endif
 }
 
-void App::setAutoScreenshot(const std::string& path, int delayMs)
+namespace {
+
+// Applied inside Profiles::Update, which is the only place that writes.
+struct ProfileEdit {
+    const std::string*  name;
+    const std::string*  region;
+    const std::string*  key;
+    const WatchService* add;
+    const int*          remove;
+};
+
+void ApplyProfileEdit(Profile& profile, void* context)
 {
-    autoShotPath_ = path;
-    autoShotAtMs_ = Platform::NowMs() + (uint64_t)std::max(0, delayMs);
+    ProfileEdit* edit = (ProfileEdit*)context;
+    if (edit->name)   profile.name    = *edit->name;
+    if (edit->region) profile.region  = *edit->region;
+    if (edit->key)    profile.tmdbKey = *edit->key;
+    if (edit->add) {
+        bool held = false;
+        for (size_t i = 0; i < profile.services.size(); ++i) {
+            if (profile.services[i].id == edit->add->id) { held = true; break; }
+        }
+        if (!held) profile.services.push_back(*edit->add);
+    }
+    if (edit->remove && *edit->remove >= 0 &&
+        *edit->remove < (int)profile.services.size()) {
+        profile.services.erase(profile.services.begin() + *edit->remove);
+    }
 }
 
-void App::setScriptedInput(const std::vector<Action>& actions, int intervalMs)
-{
-    scriptedActions_  = actions;
-    scriptIndex_      = 0;
-    scriptIntervalMs_ = std::max(50, intervalMs);
-    // Give the first library time to arrive before the replay starts.
-    nextScriptedMs_   = Platform::NowMs() + (uint64_t)scriptIntervalMs_;
-
-    // Never shoot before the script has finished.
-    const uint64_t scriptEnds = nextScriptedMs_ +
-        (uint64_t)scriptIntervalMs_ * (uint64_t)actions.size();
-    if (autoShotAtMs_ < scriptEnds) autoShotAtMs_ = scriptEnds;
-}
+}  // namespace
 
 // ------------------------------------------------------------------ flow
 
@@ -429,107 +573,740 @@ void App::startup()
             return;
         }
 
-        // A stored session skips both discovery and sign-in entirely, which
-        // is the common case after the first launch.
-        const bool restored = client_.loadSession();
-        LOGF("[auth] session %s", restored ? "restored" : "not found");
+        std::vector<JfSavedServer> known = JellyfinClient::savedServers();
+        const bool haveSession = client_.loadSession();
 
-        pool_.post([this, restored] {
-            if (restored) {
-                statusLine_ = "Signed in as " + client_.userName();
+        // Upgrading from a build that had no list: the session on disk is
+        // proof of a server worth listing, so seed it rather than making
+        // somebody set up again what they already set up once.
+        if (known.empty() && haveSession) {
+            JfSavedServer seeded;
+            seeded.url      = client_.serverUrl();
+            seeded.userName = client_.userName();
+            seeded.endpoints.push_back(seeded.url);
+            std::string name, pingError;
+            if (client_.ping(name, pingError)) seeded.name = name;
+            JellyfinClient::rememberServer(seeded);
+            known = JellyfinClient::savedServers();
+            LOGF("[auth] carried %s over into the server list",
+                 seeded.url.c_str());
+        }
+        LOGF("[auth] %lu server(s) set up", (unsigned long)known.size());
+
+        // Straight into the library when the last session is still good.
+        // Anyone with two servers can switch from the sidebar, and a session
+        // the server has dropped lands on the list instead of failing later
+        // on a page that then looks empty.
+        const bool resume = haveSession && client_.sessionValid();
+        if (haveSession && !resume) {
+            LOGF("[auth] saved session for %s is no longer accepted",
+                 client_.serverUrl().c_str());
+            client_.releaseSession();
+        }
+
+        pool_.post([this, known, resume] {
+            savedServers_ = known;
+            serversRow_   = 0;
+            statusLine_.clear();
+            if (resume) {
+                LOGF("[auth] carrying on as %s", client_.userName().c_str());
                 loadLibraries();
                 return;
             }
-            // Nothing set up at all: ask which service rather than assuming.
-            screen_      = Screen::Welcome;
-            welcomeRow_  = 0;
+            screen_ = Screen::Servers;
+            startDiscovery();
         });
     });
 }
 
-void App::beginDiscovery()
+// ----------------------------------------------------- servers and set-up
+
+namespace {
+
+// Servers listed in DataDir()/server.txt, one base URL per line, for when
+// broadcast does not reach.
+std::vector<JfServer> ReadServerOverrides()
 {
-    screen_       = Screen::ServerSelect;
-    statusLine_   = "Looking for Jellyfin servers";
+    std::vector<JfServer> out;
+
+    // Beside the settings first, then beside the executable. The 360's data
+    // directory is a cache device the debug bridge cannot write to.
+    const std::string candidates[] = {
+        Platform::DataDir()  + "/server.txt",
+        Platform::AssetDir() + "/server.txt",
+    };
+
+    FILE* fp = nullptr;
+    for (const std::string& candidate : candidates) {
+        fp = std::fopen(Platform::NativePath(candidate).c_str(), "r");
+        if (fp) break;
+    }
+    if (!fp) return out;
+
+    char line[512];
+    while (std::fgets(line, sizeof(line), fp)) {
+        std::string url(line);
+        while (!url.empty() && (url.back() == '\n' || url.back() == '\r' ||
+                                url.back() == ' '  || url.back() == '\t')) {
+            url.pop_back();
+        }
+        while (!url.empty() && (url.front() == ' ' || url.front() == '\t')) {
+            url.erase(url.begin());
+        }
+        if (url.empty() || url[0] == '#') continue;
+        if (url.find("://") == std::string::npos) url = "http://" + url;
+
+        JfServer srv;
+        srv.name    = "Server from server.txt";
+        srv.address = url;
+        out.push_back(srv);
+    }
+    std::fclose(fp);
+    return out;
+}
+
+std::string HostOf(const std::string& url)
+{
+    std::string host = url;
+    if (host.rfind("http://", 0) == 0)  host = host.substr(7);
+    if (host.rfind("https://", 0) == 0) host = host.substr(8);
+    while (!host.empty() && host.back() == '/') host.pop_back();
+    return host;
+}
+
+bool SameAddress(const std::string& a, const std::string& b)
+{
+    return HostOf(a) == HostOf(b);
+}
+
+bool ProfileHas(const JfSavedServer& profile, const std::string& address)
+{
+    if (SameAddress(profile.url, address)) return true;
+    for (const std::string& endpoint : profile.endpoints) {
+        if (SameAddress(endpoint, address)) return true;
+    }
+    return false;
+}
+
+std::string Trimmed(const std::string& text)
+{
+    std::string out = text;
+    while (!out.empty() && (out.back() == ' ' || out.back() == '\t')) out.pop_back();
+    while (!out.empty() && (out.front() == ' ' || out.front() == '\t')) {
+        out.erase(out.begin());
+    }
+    return out;
+}
+
+// The drawing, the scrolling and the reveal all read these.
+constexpr int kServerRowSaved   = 104;
+constexpr int kServerRowFound   = 76;
+constexpr int kServerRowHeading = 46;
+constexpr int kServerRowPlain   = 72;
+constexpr int kServerRowGap     = 12;
+
+}  // namespace
+
+void App::showServers()
+{
+    if (textEntryOpen()) cancelTextEntry();
+    savedServers_ = JellyfinClient::savedServers();
+    screen_       = Screen::Servers;
+    sheet_        = ServerSheet::None;
+    statusLine_.clear();
     errorLine_.clear();
-    servers_.clear();
-    serverIndex_  = 0;
-    discovering_  = true;
+
+    const std::vector<ServerRow> rows = serverRows();
+    if (serversRow_ >= (int)rows.size()) serversRow_ = (int)rows.size() - 1;
+    if (serversRow_ < 0) serversRow_ = 0;
+    if (!rows.empty() && rows[(size_t)serversRow_].kind == ServerRow::Kind::Heading) {
+        serversRow_ = nextServerRow(rows, serversRow_, 1);
+    }
+
+    // Every visit: a laptop that has moved house is on another network.
+    startDiscovery();
+}
+
+void App::startDiscovery()
+{
+    if (discovering_) return;
+    discovering_ = true;
 
     pool_.submit([this] {
         std::vector<JfServer> found = JellyfinClient::Discover(2500);
         LOGF("[discovery] %lu server(s) answered", (unsigned long)found.size());
 
-        // A saved server always appears, listed first, whether or not the
-        // broadcast found anything.
         std::vector<JfServer> overrides = ReadServerOverrides();
-        for (const JfServer& saved : overrides) {
+        for (const JfServer& listed : overrides) {
             bool already = false;
             for (const JfServer& srv : found) {
-                if (srv.address == saved.address) { already = true; break; }
+                if (SameAddress(srv.address, listed.address)) { already = true; break; }
             }
-            if (!already) found.insert(found.begin(), saved);
-            LOGF("[discovery] saved server %s", saved.address.c_str());
+            if (!already) found.insert(found.begin(), listed);
         }
 
-        for (const JfServer& srv : found) {
-            LOGF("[discovery]   %s at %s", srv.name.c_str(), srv.address.c_str());
-        }
         pool_.post([this, found] {
             servers_     = found;
-            serverIndex_ = 0;
             discovering_ = false;
-            statusLine_  = found.empty() ? "No servers found on this network"
-                                         : "Choose a server";
-            LOGF("[discovery] offering %lu server(s) to the user",
-                 (unsigned long)found.size());
         });
     });
 }
 
-void App::beginSignIn(const std::string& serverUrl)
+std::vector<App::ServerRow> App::serverRows() const
 {
-    client_.setServerUrl(serverUrl);
+    std::vector<ServerRow> rows;
 
-    // Already signed into this one: pick the session back up instead of
-    // asking for another Quick Connect code.
-    if (client_.loadSessionFor(client_.serverUrl())) {
-        LOGF("[auth] session for %s reused", client_.serverUrl().c_str());
-        toast("Signed in as " + client_.userName());
-        loadLibraries();
-        return;
+    for (size_t i = 0; i < savedServers_.size(); ++i) {
+        const JfSavedServer& saved = savedServers_[i];
+        ServerRow row;
+        row.kind     = ServerRow::Kind::Saved;
+        row.index    = (int)i;
+        row.title    = saved.title();
+        row.subtitle = HostOf(saved.url);
+        if (saved.endpoints.size() > 1) {
+            char buf[48];
+            std::snprintf(buf, sizeof(buf), "  +%d more",
+                          (int)saved.endpoints.size() - 1);
+            row.subtitle += buf;
+        }
+        row.note = saved.userName.empty() ? "Not signed in"
+                                          : "Signed in as " + saved.userName;
+        rows.push_back(row);
     }
 
-    screen_           = Screen::SignIn;
-    statusLine_       = "Contacting the server";
+    // Only what is not already set up, or the same server reads as two.
+    std::vector<ServerRow> found;
+    for (size_t i = 0; i < servers_.size(); ++i) {
+        bool known = false;
+        for (const JfSavedServer& saved : savedServers_) {
+            if (ProfileHas(saved, servers_[i].address)) { known = true; break; }
+        }
+        if (known) continue;
+
+        ServerRow row;
+        row.kind     = ServerRow::Kind::Found;
+        row.index    = (int)i;
+        row.title    = servers_[i].name.empty() ? std::string("Jellyfin")
+                                                : servers_[i].name;
+        row.subtitle = HostOf(servers_[i].address);
+        found.push_back(row);
+    }
+
+    if (!found.empty() || discovering_) {
+        ServerRow heading;
+        heading.kind  = ServerRow::Kind::Heading;
+        heading.title = "ON THIS NETWORK";
+        heading.note  = discovering_ ? "looking" : "";
+        rows.push_back(heading);
+        rows.insert(rows.end(), found.begin(), found.end());
+    }
+
+    ServerRow add;
+    add.kind  = ServerRow::Kind::AddByAddress;
+    add.title = "Add by address";
+    rows.push_back(add);
+
+    ServerRow gear;
+    gear.kind  = ServerRow::Kind::OpenSettings;
+    gear.title = "Settings";
+    rows.push_back(gear);
+    return rows;
+}
+
+int App::nextServerRow(const std::vector<ServerRow>& rows, int from,
+                       int step) const
+{
+    for (int at = from + step; at >= 0 && at < (int)rows.size(); at += step) {
+        if (rows[(size_t)at].kind != ServerRow::Kind::Heading) return at;
+    }
+    return from;
+}
+
+void App::revealServerRow()
+{
+    if (serversRow_ < 0) return;
+    if ((size_t)serversRow_ >= serversRowTop_.size()) return;
+    if (serversViewHeight_ <= 0) return;
+
+    const float top    = (float)serversRowTop_[(size_t)serversRow_];
+    const float bottom = top + (float)serversRowHeight_[(size_t)serversRow_];
+    if (top < serversScrollPx_) serversScrollPx_ = top;
+    if (bottom > serversScrollPx_ + (float)serversViewHeight_) {
+        serversScrollPx_ = bottom - (float)serversViewHeight_;
+    }
+    if (serversScrollPx_ > serversMaxScrollPx_) {
+        serversScrollPx_ = serversMaxScrollPx_;
+    }
+    if (serversScrollPx_ < 0.0f) serversScrollPx_ = 0.0f;
+}
+
+void App::drawServers()
+{
+    const int cx    = logicalW_ / 2;
+    const int listW = (logicalW_ - 96 > 760) ? 760 : logicalW_ - 96;
+    const int listX = cx - listW / 2;
+
+    render_.drawText(savedServers_.empty() ? "Add a server" : "Servers",
+                     cx, 96, FontSize::Huge, Palette::Text, Align::Center);
+
+    int y = 168;
+    if (savedServers_.empty()) {
+        y += render_.drawTextWrapped(
+            "Butter and Jelly plays what is on your own Jellyfin media "
+            "server. You will need a server on your network and an account "
+            "on it.",
+            listX, y, listW, FontSize::Body, Palette::TextDim, 3);
+        y += 20;
+    }
+
+    const std::vector<ServerRow> rows = serverRows();
+    const int count  = (int)rows.size();
+    const int bottom = logicalH_ - kHintBarHeight - 12;
+
+    // The found section appears while this screen is already up, and its
+    // heading can slide under whatever the focus was on.
+    if (serversRow_ >= count) serversRow_ = count - 1;
+    if (serversRow_ < 0) serversRow_ = 0;
+    if (count > 0 && rows[(size_t)serversRow_].kind == ServerRow::Kind::Heading) {
+        serversRow_ = nextServerRow(rows, serversRow_, 1);
+    }
+
+    const SDL_Rect clip = { listX - 8, y, listW + 16, bottom - y };
+    serversViewHeight_ = clip.h;
+    if (serversScrollPx_ > serversMaxScrollPx_) {
+        serversScrollPx_ = serversMaxScrollPx_;
+    }
+    if (serversScrollPx_ < 0.0f) serversScrollPx_ = 0.0f;
+
+    const int origin = y - (int)(serversScrollPx_ + 0.5f);
+    y = origin;
+
+    serversRowTop_.assign((size_t)count, 0);
+    serversRowHeight_.assign((size_t)count, 0);
+
+    // A sheet takes the input with it, so the list behind one is a picture.
+    const bool live = (sheet_ == ServerSheet::None);
+
+    render_.pushClip(clip);
+    clipZones(&clip);
+
+    for (int i = 0; i < count; ++i) {
+        const ServerRow& row = rows[(size_t)i];
+        const bool focused = (i == serversRow_ && live);
+        serversRowTop_[(size_t)i] = y - origin;
+
+        if (row.kind == ServerRow::Kind::Heading) {
+            serversRowHeight_[(size_t)i] = kServerRowHeading;
+            if (y + kServerRowHeading >= clip.y && y <= bottom) {
+                render_.drawText(row.title, listX, y + 14, FontSize::Small,
+                                 Palette::Accent);
+                if (!row.note.empty()) {
+                    const int phase = (int)((Platform::NowMs() / 350) % 4);
+                    render_.drawText(row.note + std::string(phase, '.'),
+                                     listX + listW, y + 14, FontSize::Small,
+                                     Palette::TextDim, Align::Right);
+                }
+            }
+            y += kServerRowHeading;
+            continue;
+        }
+
+        int height = kServerRowPlain;
+        if (row.kind == ServerRow::Kind::Saved)      height = kServerRowSaved;
+        else if (row.kind == ServerRow::Kind::Found) height = kServerRowFound;
+        else if (row.kind == ServerRow::Kind::OpenSettings) height = 62;
+        serversRowHeight_[(size_t)i] = height + kServerRowGap;
+
+        if (y + height < clip.y || y > bottom) {
+            y += height + kServerRowGap;
+            continue;
+        }
+
+        const SDL_Rect box = { listX, y, listW, height };
+        if (live) noteZone(box, HitZone::Kind::ServerRow, i);
+
+        if (row.kind != ServerRow::Kind::OpenSettings || focused) {
+            render_.fillRoundedRect(box, 10, focused ? Palette::PanelHi
+                                                     : Palette::Panel);
+        }
+        if (focused) render_.strokeRect(box, Palette::Accent, 3);
+
+        if (row.kind == ServerRow::Kind::Saved) {
+            const JfSavedServer& saved = savedServers_[(size_t)row.index];
+
+            const SDL_Rect mark = { box.x + 14, box.y + 20, 64, 64 };
+            const int tintAt = (saved.tint >= 0 &&
+                                saved.tint < Palette::kServerTintCount)
+                             ? saved.tint : 0;
+            const int faceAt = (saved.face >= 0 &&
+                                saved.face < Icon::kServerFaceCount)
+                             ? saved.face : 0;
+            const Palette::ServerTint& tint = Palette::kServerTints[tintAt];
+            const int corner = 12;
+            render_.fillRoundedRect(mark, corner, tint.from);
+            // Between the corners only: a rounded rectangle is full width
+            // there, so the ramp lands inside the shape rather than
+            // squaring it off.
+            render_.fillGradient({ mark.x, mark.y + corner, mark.w,
+                                   mark.h - corner * 2 }, tint.to, false, 0, 210);
+            render_.drawUiIcon(Icon::kServerFaces[faceAt].glyph,
+                               { mark.x + 13, mark.y + 13, mark.w - 26,
+                                 mark.h - 26 }, Palette::Text);
+
+            // After the row, so a tap tests it first.
+            const int side = 52;
+            const SDL_Rect edit = { box.x + listW - side - 16,
+                                    box.y + (height - side) / 2, side, side };
+            if (live) noteZone(edit, HitZone::Kind::EditServer, row.index);
+            if (render_.hasUiIconFont()) {
+                render_.drawUiIcon(Icon::Gear,
+                                   { edit.x + 12, edit.y + 12, side - 24,
+                                     side - 24 },
+                                   isPressed(edit) ? Palette::Accent
+                                                   : Palette::TextDim);
+            } else {
+                render_.drawText("Edit", edit.x + side / 2, edit.y + 16,
+                                 FontSize::Small, Palette::TextDim,
+                                 Align::Center);
+            }
+
+            const int textX = mark.x + mark.w + 16;
+            const int textW = edit.x - textX - 12;
+            render_.drawTextClipped(row.title, textX, box.y + 16, textW,
+                                    FontSize::Title, Palette::Text);
+            render_.drawTextClipped(row.subtitle, textX, box.y + 52, textW,
+                                    FontSize::Small, Palette::TextDim);
+            render_.drawTextClipped(
+                row.note, textX, box.y + 76, textW, FontSize::Small,
+                savedServers_[(size_t)row.index].userName.empty()
+                    ? Palette::TextDim : Palette::AccentWarm);
+            y += height + kServerRowGap;
+            continue;
+        }
+
+        if (row.kind == ServerRow::Kind::Found) {
+            render_.drawTextClipped(row.title, box.x + 24, box.y + 12,
+                                    listW - 100, FontSize::Body,
+                                    focused ? Palette::Text : Palette::TextDim);
+            render_.drawTextClipped(row.subtitle, box.x + 24, box.y + 42,
+                                    listW - 100, FontSize::Small,
+                                    Palette::TextDim);
+            render_.drawText("Set up", box.x + listW - 24, box.y + 26,
+                             FontSize::Small,
+                             focused ? Palette::Accent : Palette::TextDim,
+                             Align::Right);
+            y += height + kServerRowGap;
+            continue;
+        }
+
+        if (row.kind == ServerRow::Kind::OpenSettings && render_.hasUiIconFont()) {
+            const int textWidth = render_.textWidth(row.title, FontSize::Body);
+            render_.drawUiIcon(Icon::Gear,
+                               { cx - textWidth / 2 - 40, box.y + 18, 26, 26 },
+                               focused ? Palette::Text : Palette::TextDim);
+        }
+        render_.drawText(row.title, cx, box.y + (height - 30) / 2,
+                         FontSize::Body,
+                         focused ? Palette::Text : Palette::TextDim,
+                         Align::Center);
+        y += height + kServerRowGap;
+    }
+
+    clipZones(nullptr);
+    render_.popClip();
+
+    const int content = y - origin;
+    serversMaxScrollPx_ = (float)(content > clip.h ? content - clip.h : 0);
+    if (serversScrollPx_ > serversMaxScrollPx_) {
+        serversScrollPx_ = serversMaxScrollPx_;
+    }
+
+    if (live && !errorLine_.empty()) {
+        render_.drawTextClipped(errorLine_, cx, bottom - 34, listW,
+                                FontSize::Small, Palette::Danger, Align::Center);
+    }
+
+    if (!live) drawSheet();
+}
+
+void App::handleServersAction(Action action)
+{
+    if (sheet_ != ServerSheet::None) { handleSheetAction(action); return; }
+
+    const std::vector<ServerRow> rows = serverRows();
+    if (rows.empty()) return;
+    if (serversRow_ >= (int)rows.size()) serversRow_ = (int)rows.size() - 1;
+    if (serversRow_ < 0) serversRow_ = 0;
+    if (rows[(size_t)serversRow_].kind == ServerRow::Kind::Heading) {
+        serversRow_ = nextServerRow(rows, serversRow_, 1);
+    }
+
+    switch (action) {
+        case Action::Up:
+            serversRow_ = nextServerRow(rows, serversRow_, -1);
+            revealServerRow();
+            return;
+        case Action::Down:
+            serversRow_ = nextServerRow(rows, serversRow_, 1);
+            revealServerRow();
+            return;
+        case Action::Refresh:
+            startDiscovery();
+            return;
+        case Action::Options:
+            if (rows[(size_t)serversRow_].kind == ServerRow::Kind::Saved) {
+                openEditSheet(rows[(size_t)serversRow_].index);
+            }
+            return;
+        case Action::Accept:
+            break;
+        default:
+            return;
+    }
+
     errorLine_.clear();
+    const ServerRow& row = rows[(size_t)serversRow_];
+    switch (row.kind) {
+        case ServerRow::Kind::Saved:
+            connectTo(savedServers_[(size_t)row.index]);
+            break;
+        case ServerRow::Kind::Found: {
+            // Kept, so it survives the broadcast not answering next time.
+            JfSavedServer profile;
+            profile.url  = servers_[(size_t)row.index].address;
+            profile.name = servers_[(size_t)row.index].name;
+            profile.endpoints.push_back(profile.url);
+            connectTo(profile);
+            break;
+        }
+        case ServerRow::Kind::AddByAddress:
+            beginTextEntry(KeyboardFor::ServerAddress);
+            break;
+        case ServerRow::Kind::OpenSettings:
+            showSettings(Screen::Servers);
+            break;
+        default:
+            break;
+    }
+}
+
+// Removing a server takes its session with it, so the next visit starts
+// from nothing rather than from a token the server may have already dropped.
+void App::forgetSavedServer(int index)
+{
+    if (index < 0 || index >= (int)savedServers_.size()) return;
+
+    const std::string url = savedServers_[(size_t)index].url;
+    JellyfinClient::forgetServer(url);
+    savedServers_ = JellyfinClient::savedServers();
+
+    const std::vector<ServerRow> rows = serverRows();
+    if (serversRow_ >= (int)rows.size()) serversRow_ = (int)rows.size() - 1;
+    if (serversRow_ < 0) serversRow_ = 0;
+    toast("Forgot that server");
+}
+
+// Tries each of the profile's addresses in turn.
+void App::connectTo(const JfSavedServer& profile)
+{
+    editProfile_ = profile;
+    editIndex_   = -1;
+    for (size_t i = 0; i < savedServers_.size(); ++i) {
+        if (SameAddress(savedServers_[i].url, profile.url)) {
+            editIndex_ = (int)i;
+            break;
+        }
+    }
+
+    sheet_            = ServerSheet::SignIn;
+    sheetRow_         = 0;
+    sheetScrollPx_    = 0.0f;
+    signInBusy_       = true;
+    signInUser_.clear();
+    signInPassword_.clear();
+    signInServerName_ = profile.title();
+    quickConnectCode_.clear();
+    statusLine_       = "Reaching the server";
+    errorLine_.clear();
+
+    std::vector<std::string> tries = profile.endpoints;
+    if (tries.empty()) tries.push_back(profile.url);
+    bool listed = false;
+    for (const std::string& url : tries) {
+        if (SameAddress(url, profile.url)) { listed = true; break; }
+    }
+    // The address it was last reached at goes first: on a home network that
+    // is the local one, and trying it first is what makes the local one win.
+    if (!listed) tries.insert(tries.begin(), profile.url);
+
+    pool_.submit([this, tries] {
+        std::string reached, reachedName, lastError;
+        for (const std::string& url : tries) {
+            client_.setServerUrl(url);
+            std::string name, error;
+            if (client_.ping(name, error)) {
+                reached     = client_.serverUrl();
+                reachedName = name;
+                break;
+            }
+            lastError = error;
+            LOGF("[servers] %s did not answer: %s", url.c_str(), error.c_str());
+        }
+
+        if (reached.empty()) {
+            // A machine with no working network times every address out the
+            // same way, so say that instead of blaming whichever server was
+            // picked.
+            const char* fault = Platform::NetworkFault();
+            if (fault[0]) {
+                pool_.post([this, fault] {
+                    signInBusy_ = false;
+                    statusLine_.clear();
+                    errorLine_  = fault;
+                });
+                return;
+            }
+            pool_.post([this, lastError] {
+                signInBusy_ = false;
+                statusLine_.clear();
+                errorLine_  = lastError.empty() ? "Could not reach that server"
+                                                : lastError;
+            });
+            return;
+        }
+
+        // A token already on disk for this one, still good, means no sign in
+        // at all. Checked rather than assumed: a server that has dropped the
+        // session should ask, not fail on the first page.
+        const bool resumed = client_.loadSessionFor(reached) &&
+                             client_.sessionValid();
+        const bool quick   = resumed ? false : client_.quickConnectEnabled();
+
+        pool_.post([this, reached, reachedName, resumed, quick] {
+            signInBusy_ = false;
+            statusLine_.clear();
+            signInServerName_ = reachedName.empty() ? editProfile_.title()
+                                                    : reachedName;
+
+            // What answered is what gets remembered, and it joins the
+            // profile's addresses rather than replacing them.
+            editProfile_.url = reached;
+            if (editProfile_.name.empty()) editProfile_.name = reachedName;
+            bool held = false;
+            for (const std::string& url : editProfile_.endpoints) {
+                if (SameAddress(url, reached)) { held = true; break; }
+            }
+            if (!held) editProfile_.endpoints.push_back(reached);
+            if (resumed) editProfile_.userName = client_.userName();
+            JellyfinClient::rememberServer(editProfile_);
+            savedServers_ = JellyfinClient::savedServers();
+
+            if (resumed) {
+                LOGF("[auth] session for %s reused", reached.c_str());
+                closeSheet();
+                toast("Signed in as " + client_.userName());
+                loadLibraries();
+                return;
+            }
+
+            signInQuickConnect_ = quick;
+            if (quick) beginQuickConnect();
+        });
+    });
+}
+
+void App::openEditSheet(int savedIndex)
+{
+    if (savedIndex < 0 || savedIndex >= (int)savedServers_.size()) return;
+    editIndex_     = savedIndex;
+    editProfile_   = savedServers_[(size_t)savedIndex];
+    editEndpoint_  = -1;
+    sheet_         = ServerSheet::Edit;
+    sheetRow_      = 0;
+    sheetScrollPx_ = 0.0f;
+    errorLine_.clear();
+}
+
+void App::closeSheet()
+{
+    if (sheet_ == ServerSheet::SignIn) client_.quickConnectCancel();
+    sheet_         = ServerSheet::None;
+    sheetRow_      = 0;
+    sheetScrollPx_ = 0.0f;
+    quickConnectCode_.clear();
+    signInPassword_.clear();
+    pendingAddress_.clear();
+    statusLine_.clear();
+    errorLine_.clear();
+}
+
+void App::keepEditedProfile()
+{
+    JellyfinClient::rememberServer(editProfile_);
+    savedServers_ = JellyfinClient::savedServers();
+}
+
+void App::beginQuickConnect()
+{
+    signInBusy_ = true;
+    statusLine_ = "Asking for a code";
     quickConnectCode_.clear();
 
     pool_.submit([this] {
-        std::string serverName, error;
-        if (!client_.ping(serverName, error)) {
-            pool_.post([this, error] {
-                errorLine_ = error;
-                statusLine_ = "Could not reach that server";
-            });
-            return;
-        }
-
-        std::string code;
+        std::string error, code;
         if (!client_.quickConnectStart(code, error)) {
             pool_.post([this, error] {
-                errorLine_  = error;
-                statusLine_ = "Quick Connect unavailable";
+                // The password fields are on the same panel, so this is
+                // a line of text rather than a dead end.
+                signInBusy_         = false;
+                signInQuickConnect_ = false;
+                statusLine_.clear();
+                LOGF("[auth] quick connect unavailable: %s", error.c_str());
             });
             return;
         }
 
-        pool_.post([this, code, serverName] {
-            quickConnectCode_  = code;
-            signInServerName_  = serverName;
-            statusLine_        = "Waiting for approval";
-            nextPollMs_        = Platform::NowMs() + kPollIntervalMs;
-            signInDeadlineMs_  = Platform::NowMs() + kSignInWindowMs;
+        pool_.post([this, code] {
+            signInBusy_       = false;
+            quickConnectCode_ = code;
+            statusLine_       = "Waiting for approval";
+            nextPollMs_       = Platform::NowMs() + kPollIntervalMs;
+            signInDeadlineMs_ = Platform::NowMs() + kSignInWindowMs;
+        });
+    });
+}
+
+void App::submitCredentials()
+{
+    if (signInBusy_) return;
+    if (signInUser_.empty()) {
+        errorLine_ = "Enter a user name first";
+        return;
+    }
+
+    signInBusy_ = true;
+    errorLine_.clear();
+    statusLine_ = "Signing in";
+
+    const std::string user = signInUser_;
+    const std::string pass = signInPassword_;
+    pool_.submit([this, user, pass] {
+        std::string error;
+        const bool ok = client_.authenticateByName(user, pass, error);
+        pool_.post([this, ok, error] {
+            signInBusy_ = false;
+            statusLine_.clear();
+            if (!ok) {
+                errorLine_ = error;
+                return;
+            }
+            // Not kept a moment longer than it takes to send.
+            signInPassword_.clear();
+            editProfile_.userName = client_.userName();
+            keepEditedProfile();
+            closeSheet();
+            toast("Signed in as " + client_.userName());
+            loadLibraries();
         });
     });
 }
@@ -548,13 +1325,17 @@ void App::pollQuickConnect()
             const bool ok = client_.quickConnectFinish(finishError);
             pool_.post([this, ok, finishError] {
                 pollInFlight_ = false;
-                if (ok) {
-                    toast("Signed in as " + client_.userName());
-                    loadLibraries();
-                } else {
-                    errorLine_  = finishError;
-                    statusLine_ = "Sign-in failed";
+                if (!ok) {
+                    quickConnectCode_.clear();
+                    statusLine_.clear();
+                    errorLine_ = finishError;
+                    return;
                 }
+                editProfile_.userName = client_.userName();
+                keepEditedProfile();
+                closeSheet();
+                toast("Signed in as " + client_.userName());
+                loadLibraries();
             });
             return;
         }
@@ -563,11 +1344,590 @@ void App::pollQuickConnect()
             pollInFlight_ = false;
             if (state == QuickConnectState::Expired) {
                 quickConnectCode_.clear();
-                statusLine_ = "That code expired";
-                errorLine_  = "Press A to get a new one";
+                statusLine_.clear();
+                errorLine_ = "That code expired";
             }
         });
     });
+}
+
+// For a server discovery cannot see. Closing the keyboard commits.
+void App::commitManualServer()
+{
+    const std::string address = Trimmed(searchTerm_);
+    searchTerm_.clear();
+    keyboardFor_ = KeyboardFor::Search;
+    if (address.empty()) return;
+
+    // Never guessed at. A bare host assumed to be plain http reaches a
+    // server that only answers TLS, which then redirects, and a redirected
+    // sign in arrives as a GET with no body: it looks like the server
+    // refusing the password rather than like the wrong address.
+    if (address.find("://") == std::string::npos) {
+        pendingAddress_ = address;
+        sheet_          = ServerSheet::Scheme;
+        sheetRow_       = BJ_HAS_TLS ? 0 : 1;
+        sheetScrollPx_  = 0.0f;
+        errorLine_.clear();
+        return;
+    }
+
+    JfSavedServer profile;
+    profile.url = address;
+    profile.endpoints.push_back(address);
+    connectTo(profile);
+}
+
+// ---------------------------------------------------------------- sheets
+
+std::vector<App::SheetRow> App::sheetRows() const
+{
+    std::vector<SheetRow> rows;
+    auto add = [&rows](SheetRow::Kind kind, const std::string& label,
+                       const std::string& value, int index) {
+        SheetRow row;
+        row.kind  = kind;
+        row.label = label;
+        row.value = value;
+        row.index = index;
+        rows.push_back(row);
+    };
+    auto heading = [&add](const char* title) {
+        add(SheetRow::Kind::Heading, title, "", 0);
+    };
+    auto note = [&add](const std::string& text) {
+        add(SheetRow::Kind::Note, "", text, 0);
+    };
+
+    if (sheet_ == ServerSheet::Scheme) {
+        note("The address did not say. Pick one, because guessing wrong "
+             "looks like a server refusing your password rather than like "
+             "the wrong address.");
+        add(SheetRow::Kind::SchemeSecure, "Secure",
+            "https://" + pendingAddress_, 0);
+        add(SheetRow::Kind::SchemeInsecure, "Insecure",
+            "http://" + pendingAddress_, 0);
+        return rows;
+    }
+
+    if (sheet_ == ServerSheet::SignIn) {
+        if (signInBusy_ && quickConnectCode_.empty()) {
+            note(statusLine_.empty() ? "Working" : statusLine_);
+        }
+        if (!quickConnectCode_.empty()) {
+            add(SheetRow::Kind::SignInCode, "", quickConnectCode_, 0);
+        } else if (!signInQuickConnect_ && !signInBusy_) {
+            note("Quick Connect is off on this server, so a name and "
+                 "password is the way in.");
+        } else if (!signInBusy_) {
+            add(SheetRow::Kind::SignInRetryCode, "Quick Connect",
+                "get a code to approve", 0);
+        }
+
+        heading("OR TYPE YOUR DETAILS");
+        add(SheetRow::Kind::SignInUser, "User name",
+            signInUser_.empty() ? "not set" : signInUser_, 0);
+        add(SheetRow::Kind::SignInPassword, "Password",
+            signInPassword_.empty() ? "not set"
+                                    : std::string(signInPassword_.size(), '*'), 0);
+        add(SheetRow::Kind::SignInGo, "",
+            signInBusy_ ? "Signing in" : "Sign in", 0);
+        return rows;
+    }
+
+    if (sheet_ == ServerSheet::Edit) {
+        add(SheetRow::Kind::EditName, "Name",
+            editProfile_.label.empty()
+                ? (editProfile_.name.empty()
+                       ? std::string("not set")
+                       : editProfile_.name + ", its own name")
+                : editProfile_.label, 0);
+        add(SheetRow::Kind::EditFace, "Icon", "", 0);
+        add(SheetRow::Kind::EditTint, "Color", "", 0);
+
+        heading("ADDRESSES");
+        note("Every way this same server can be reached. They are tried in "
+             "order, so the one at home belongs above the one from outside.");
+        for (size_t i = 0; i < editProfile_.endpoints.size(); ++i) {
+            add(SheetRow::Kind::EditEndpoint, "", editProfile_.endpoints[i],
+                (int)i);
+        }
+        add(SheetRow::Kind::EditAddEndpoint, "", "Add another address", 0);
+
+        heading("REQUESTS");
+        add(SheetRow::Kind::EditSeerrMode, "Seerr",
+            editProfile_.seerrSetup == 0 ? "found beside this server"
+                                         : "at an address of its own", 0);
+        if (editProfile_.seerrSetup != 0) {
+            add(SheetRow::Kind::EditSeerrAddress, "Address",
+                editProfile_.seerrUrl.empty() ? "not set" : editProfile_.seerrUrl,
+                0);
+        }
+
+        heading("");
+        if (!editProfile_.userName.empty()) {
+            add(SheetRow::Kind::EditSignOut, "",
+                "Sign out of " + editProfile_.userName, 0);
+        }
+        add(SheetRow::Kind::EditForget, "", "Forget this server", 0);
+        add(SheetRow::Kind::EditDone, "", "Done", 0);
+        return rows;
+    }
+
+    return rows;
+}
+
+int App::nextSheetRow(const std::vector<SheetRow>& rows, int from, int step) const
+{
+    for (int at = from + step; at >= 0 && at < (int)rows.size(); at += step) {
+        const SheetRow::Kind kind = rows[(size_t)at].kind;
+        if (kind == SheetRow::Kind::Heading)    continue;
+        if (kind == SheetRow::Kind::Note)       continue;
+        if (kind == SheetRow::Kind::SignInCode) continue;
+#if !BJ_HAS_TLS
+        // Nothing here can reach an encrypted server, so the stick does not
+        // stop on the option that says so.
+        if (kind == SheetRow::Kind::SchemeSecure) continue;
+#endif
+        return at;
+    }
+    return from;
+}
+
+void App::drawSheet()
+{
+    if (sheet_ == ServerSheet::None) return;
+
+    render_.fillRect({ 0, 0, logicalW_, logicalH_ }, Palette::Shadow);
+
+    const int panelW = (logicalW_ - 80 > 760) ? 760 : logicalW_ - 80;
+    // Clear of the hint bar: the buttons it names still work while a panel
+    // is up, so it cannot be covered by one.
+    const int panelH = logicalH_ - 96 - kHintBarHeight;
+    const SDL_Rect panel = { logicalW_ / 2 - panelW / 2, 48, panelW, panelH };
+    render_.fillRoundedRect(panel, 14, Palette::Panel);
+    render_.strokeRect(panel, Palette::PanelHi, 2);
+
+    const int left  = panel.x + 32;
+    const int width = panel.w - 64;
+    const int cx    = panel.x + panel.w / 2;
+    int y = panel.y + 28;
+
+    std::string title, subtitle;
+    switch (sheet_) {
+        case ServerSheet::Scheme:
+            title    = "How should this be reached?";
+            subtitle = pendingAddress_;
+            break;
+        case ServerSheet::SignIn:
+            title    = "Sign in";
+            subtitle = signInServerName_.empty()
+                     ? HostOf(client_.serverUrl())
+                     : signInServerName_ + "  -  " + HostOf(client_.serverUrl());
+            break;
+        case ServerSheet::Edit:
+            title    = editProfile_.title();
+            subtitle = HostOf(editProfile_.url);
+            break;
+        default:
+            break;
+    }
+    render_.drawTextClipped(title, left, y, width, FontSize::Title,
+                            Palette::Text);
+    y += 44;
+    if (!subtitle.empty()) {
+        render_.drawTextClipped(subtitle, left, y, width, FontSize::Small,
+                                Palette::TextDim);
+        y += 30;
+    }
+
+    // A way out that does not need a controller button or a system gesture.
+    const SDL_Rect close = { panel.x + panel.w - 60, panel.y + 16, 44, 44 };
+    noteZone(close, Action::Back);
+    drawCross(close, isPressed(close) ? Palette::Danger : Palette::TextDim);
+
+    const int bottom = panel.y + panel.h - 20;
+    const std::vector<SheetRow> rows = sheetRows();
+    const int count = (int)rows.size();
+
+    // Rows come and go under the focus while a panel is up: a code arrives,
+    // an address is added. Never leave it on something that cannot be
+    // pressed.
+    if (sheetRow_ >= count) sheetRow_ = count - 1;
+    if (sheetRow_ < 0) sheetRow_ = 0;
+    if (count > 0) {
+        const SheetRow::Kind here = rows[(size_t)sheetRow_].kind;
+        if (here == SheetRow::Kind::Heading || here == SheetRow::Kind::Note ||
+            here == SheetRow::Kind::SignInCode) {
+            sheetRow_ = nextSheetRow(rows, sheetRow_, 1);
+        }
+    }
+
+    const SDL_Rect clip = { panel.x + 8, y, panel.w - 16, bottom - y };
+    sheetViewHeight_ = clip.h;
+    if (sheetScrollPx_ > sheetMaxScrollPx_) sheetScrollPx_ = sheetMaxScrollPx_;
+    if (sheetScrollPx_ < 0.0f) sheetScrollPx_ = 0.0f;
+
+    const int origin = y - (int)(sheetScrollPx_ + 0.5f);
+    y = origin;
+    sheetRowTop_.assign((size_t)count, 0);
+    sheetRowHeight_.assign((size_t)count, 0);
+
+    render_.pushClip(clip);
+    clipZones(&clip);
+
+    for (int i = 0; i < count; ++i) {
+        const SheetRow& row = rows[(size_t)i];
+        const bool focused = (i == sheetRow_);
+        sheetRowTop_[(size_t)i] = y - origin;
+
+        if (row.kind == SheetRow::Kind::Heading) {
+            const int height = row.label.empty() ? 24 : 44;
+            sheetRowHeight_[(size_t)i] = height;
+            if (!row.label.empty() && y + height >= clip.y && y <= bottom) {
+                render_.drawText(row.label, left, y + 12, FontSize::Small,
+                                 Palette::Accent);
+            }
+            y += height;
+            continue;
+        }
+
+        if (row.kind == SheetRow::Kind::Note) {
+            const int used = render_.drawTextWrapped(row.value, left, y + 4,
+                                                     width, FontSize::Small,
+                                                     Palette::TextDim, 4);
+            sheetRowHeight_[(size_t)i] = used + 16;
+            y += used + 16;
+            continue;
+        }
+
+        if (row.kind == SheetRow::Kind::SignInCode) {
+            const int height = 232;
+            sheetRowHeight_[(size_t)i] = height;
+
+            const int codeW = (width > 520) ? 520 : width;
+            const SDL_Rect box = { cx - codeW / 2, y + 8, codeW, 120 };
+            render_.fillRoundedRect(box, 16, Palette::PanelHi);
+            render_.strokeRect(box, Palette::Accent, 3);
+
+            // Letter spaced: read off a television across a room.
+            std::string spaced;
+            for (size_t at = 0; at < row.value.size(); ++at) {
+                if (at) spaced += ' ';
+                spaced += row.value[at];
+            }
+            render_.drawTextClipped(spaced, cx, box.y + 18, codeW - 24,
+                                    FontSize::Display, Palette::Text,
+                                    Align::Center);
+
+            std::string waiting = statusLine_;
+            const uint64_t now = Platform::NowMs();
+            if (signInDeadlineMs_ > now) {
+                char buf[64];
+                const int left_s = (int)((signInDeadlineMs_ - now) / 1000);
+                std::snprintf(buf, sizeof(buf), "  -  expires in %d:%02d",
+                              left_s / 60, left_s % 60);
+                waiting += buf;
+            }
+            render_.drawTextClipped(waiting, cx, box.y + box.h + 14, width,
+                                    FontSize::Small, Palette::TextDim,
+                                    Align::Center);
+            render_.drawTextWrapped(
+                "In Jellyfin on any device, open your user menu, choose "
+                "Quick Connect and enter this code.",
+                left, box.y + box.h + 42, width, FontSize::Small,
+                Palette::TextDim, 2);
+            y += height;
+            continue;
+        }
+
+        if (row.kind == SheetRow::Kind::EditFace ||
+            row.kind == SheetRow::Kind::EditTint) {
+            const int height = 104;
+            sheetRowHeight_[(size_t)i] = height;
+            if (y + height < clip.y || y > bottom) { y += height; continue; }
+
+            render_.drawText(row.label, left, y + 8, FontSize::Body,
+                             focused ? Palette::Text : Palette::TextDim);
+
+            const bool faces = (row.kind == SheetRow::Kind::EditFace);
+            const int swatches = faces ? Icon::kServerFaceCount
+                                       : Palette::kServerTintCount;
+            const int side = 52;
+            const int gap  = (width - swatches * side) / (swatches > 1 ? swatches - 1 : 1);
+            for (int at = 0; at < swatches; ++at) {
+                const SDL_Rect box = { left + at * (side + gap), y + 40,
+                                       side, side };
+                noteZone(box, HitZone::Kind::SheetRow, i * 100 + at);
+                const bool chosen = faces ? (editProfile_.face == at)
+                                          : (editProfile_.tint == at);
+                if (faces) {
+                    render_.fillRoundedRect(box, 10, Palette::PanelHi);
+                    render_.drawUiIcon(Icon::kServerFaces[at].glyph,
+                                       { box.x + 10, box.y + 10, side - 20,
+                                         side - 20 },
+                                       chosen ? Palette::Text : Palette::TextDim);
+                } else {
+                    const Palette::ServerTint& tint = Palette::kServerTints[at];
+                    render_.fillRoundedRect(box, 10, tint.from);
+                    render_.fillGradient({ box.x, box.y + 10, box.w,
+                                           box.h - 20 }, tint.to, false, 0, 210);
+                }
+                if (chosen) render_.strokeRect(box, Palette::Accent, 3);
+            }
+            y += height;
+            continue;
+        }
+
+        const int height = (row.kind == SheetRow::Kind::SchemeSecure ||
+                            row.kind == SheetRow::Kind::SchemeInsecure) ? 92 : 78;
+        sheetRowHeight_[(size_t)i] = height;
+        if (y + height < clip.y || y > bottom) { y += height; continue; }
+
+        const SDL_Rect box = { left, y, width, height - 8 };
+        const bool usable = !(row.kind == SheetRow::Kind::SchemeSecure &&
+                              !BJ_HAS_TLS);
+        if (usable) noteZone(box, HitZone::Kind::SheetRow, i * 100);
+
+        // The buttons read as buttons, the rest as rows.
+        const bool isButton = (row.kind == SheetRow::Kind::SignInGo ||
+                               row.kind == SheetRow::Kind::EditDone ||
+                               row.kind == SheetRow::Kind::EditForget ||
+                               row.kind == SheetRow::Kind::EditSignOut);
+        if (isButton) {
+            const bool danger = (row.kind == SheetRow::Kind::EditForget);
+            drawButton(box, row.value,
+                       row.kind == SheetRow::Kind::SignInGo ||
+                       row.kind == SheetRow::Kind::EditDone, focused);
+            if (danger) {
+                render_.strokeRect(box, focused ? Palette::Danger
+                                                : Palette::PanelHi, 2);
+            }
+            y += height;
+            continue;
+        }
+
+        render_.fillRoundedRect(box, 8, focused ? Palette::PanelHi
+                                                : Palette::Background);
+        if (focused) render_.strokeRect(box, Palette::Accent, 3);
+
+        if (row.kind == SheetRow::Kind::SchemeSecure ||
+            row.kind == SheetRow::Kind::SchemeInsecure) {
+            const SDL_Rect tick = { box.x + 18, box.y + 26, 32, 32 };
+            render_.strokeRect(tick, usable ? Palette::TextDim
+                                            : Palette::PanelHi, 2);
+            if (focused && usable) {
+                render_.fillRoundedRect({ tick.x + 7, tick.y + 7, 18, 18 }, 4,
+                                        Palette::Accent);
+            }
+            const int textX = tick.x + tick.w + 16;
+            const int textW = box.w - (textX - box.x) - 20;
+            render_.drawTextClipped(row.label + "   " + row.value, textX,
+                                    box.y + 14, textW, FontSize::Body,
+                                    usable ? Palette::Text : Palette::TextDim);
+            const char* blurb =
+                (row.kind == SheetRow::Kind::SchemeSecure)
+                    ? (BJ_HAS_TLS
+                        ? "Encrypted. What a server reached by name almost "
+                          "always wants."
+                        : "This console has no TLS, so it cannot reach a "
+                          "secure server.")
+                    : "Not encrypted. Normal on your own network, and the "
+                      "only way in for a console.";
+            render_.drawTextWrapped(blurb, textX, box.y + 44, textW,
+                                    FontSize::Small, Palette::TextDim, 2);
+            y += height;
+            continue;
+        }
+
+        if (!row.label.empty()) {
+            render_.drawText(row.label, box.x + 20, box.y + 14, FontSize::Body,
+                             focused ? Palette::Text : Palette::TextDim);
+            render_.drawTextClipped(row.value, box.x + box.w - 20, box.y + 16,
+                                    box.w / 2, FontSize::Small,
+                                    Palette::TextDim, Align::Right);
+        } else {
+            render_.drawTextClipped(row.value, box.x + 20, box.y + 20,
+                                    box.w - 40, FontSize::Body,
+                                    focused ? Palette::Text : Palette::TextDim);
+        }
+        y += height;
+    }
+
+    clipZones(nullptr);
+    render_.popClip();
+
+    const int content = y - origin;
+    sheetMaxScrollPx_ = (float)(content > clip.h ? content - clip.h : 0);
+    if (sheetScrollPx_ > sheetMaxScrollPx_) sheetScrollPx_ = sheetMaxScrollPx_;
+
+    if (!errorLine_.empty()) {
+        render_.drawTextClipped(errorLine_, cx, bottom - 6, width,
+                                FontSize::Small, Palette::Danger, Align::Center);
+    }
+}
+
+void App::handleSheetAction(Action action)
+{
+    const std::vector<SheetRow> rows = sheetRows();
+    if (rows.empty()) { closeSheet(); return; }
+    if (sheetRow_ >= (int)rows.size()) sheetRow_ = (int)rows.size() - 1;
+    if (sheetRow_ < 0) sheetRow_ = 0;
+
+    const SheetRow::Kind here = rows[(size_t)sheetRow_].kind;
+    if (here == SheetRow::Kind::Heading || here == SheetRow::Kind::Note ||
+        here == SheetRow::Kind::SignInCode) {
+        sheetRow_ = nextSheetRow(rows, sheetRow_, 1);
+    }
+
+    switch (action) {
+        case Action::Back:
+            // Edited details are kept on the way out: there is a Done row,
+            // but backing out of a form and losing the typing is the kind of
+            // thing that makes people set a server up twice.
+            if (sheet_ == ServerSheet::Edit) keepEditedProfile();
+            closeSheet();
+            return;
+        case Action::Up:
+            sheetRow_ = nextSheetRow(rows, sheetRow_, -1);
+            break;
+        case Action::Down:
+            sheetRow_ = nextSheetRow(rows, sheetRow_, 1);
+            break;
+        case Action::Left:
+        case Action::Right: {
+            // The pickers are a row of swatches, so sideways walks them.
+            const SheetRow& row = rows[(size_t)sheetRow_];
+            const int step = (action == Action::Right) ? 1 : -1;
+            if (row.kind == SheetRow::Kind::EditFace) {
+                editProfile_.face =
+                    (editProfile_.face + step + Icon::kServerFaceCount) %
+                    Icon::kServerFaceCount;
+            } else if (row.kind == SheetRow::Kind::EditTint) {
+                editProfile_.tint =
+                    (editProfile_.tint + step + Palette::kServerTintCount) %
+                    Palette::kServerTintCount;
+            }
+            return;
+        }
+        case Action::Options: {
+            // An address the profile no longer needs.
+            const SheetRow& row = rows[(size_t)sheetRow_];
+            if (row.kind == SheetRow::Kind::EditEndpoint &&
+                editProfile_.endpoints.size() > 1) {
+                editProfile_.endpoints.erase(
+                    editProfile_.endpoints.begin() + row.index);
+                keepEditedProfile();
+            }
+            return;
+        }
+        case Action::Accept:
+            activateSheetRow(rows[(size_t)sheetRow_]);
+            return;
+        default:
+            return;
+    }
+
+    // Whatever the focus landed on has to be on screen.
+    if (sheetRow_ >= 0 && (size_t)sheetRow_ < sheetRowTop_.size() &&
+        sheetViewHeight_ > 0) {
+        const float top    = (float)sheetRowTop_[(size_t)sheetRow_];
+        const float bottom = top + (float)sheetRowHeight_[(size_t)sheetRow_];
+        if (top < sheetScrollPx_) sheetScrollPx_ = top;
+        if (bottom > sheetScrollPx_ + (float)sheetViewHeight_) {
+            sheetScrollPx_ = bottom - (float)sheetViewHeight_;
+        }
+        if (sheetScrollPx_ > sheetMaxScrollPx_) sheetScrollPx_ = sheetMaxScrollPx_;
+        if (sheetScrollPx_ < 0.0f) sheetScrollPx_ = 0.0f;
+    }
+}
+
+void App::activateSheetRow(const SheetRow& row)
+{
+    switch (row.kind) {
+        case SheetRow::Kind::SchemeSecure:
+        case SheetRow::Kind::SchemeInsecure: {
+#if !BJ_HAS_TLS
+            if (row.kind == SheetRow::Kind::SchemeSecure) return;
+#endif
+            const std::string url =
+                (row.kind == SheetRow::Kind::SchemeSecure ? "https://"
+                                                          : "http://") +
+                pendingAddress_;
+            pendingAddress_.clear();
+            JfSavedServer profile;
+            profile.url = url;
+            profile.endpoints.push_back(url);
+            connectTo(profile);
+            return;
+        }
+
+        case SheetRow::Kind::SignInRetryCode:
+            errorLine_.clear();
+            beginQuickConnect();
+            return;
+        case SheetRow::Kind::SignInUser:
+            beginTextEntry(KeyboardFor::SignInUser, signInUser_);
+            return;
+        case SheetRow::Kind::SignInPassword:
+            beginTextEntry(KeyboardFor::SignInPassword);
+            return;
+        case SheetRow::Kind::SignInGo:
+            submitCredentials();
+            return;
+
+        case SheetRow::Kind::EditName:
+            beginTextEntry(KeyboardFor::ServerLabel, editProfile_.label);
+            return;
+        case SheetRow::Kind::EditFace:
+            editProfile_.face = (editProfile_.face + 1) % Icon::kServerFaceCount;
+            return;
+        case SheetRow::Kind::EditTint:
+            editProfile_.tint =
+                (editProfile_.tint + 1) % Palette::kServerTintCount;
+            return;
+        case SheetRow::Kind::EditEndpoint:
+            editEndpoint_ = row.index;
+            beginTextEntry(KeyboardFor::ServerEndpoint, row.value);
+            return;
+        case SheetRow::Kind::EditAddEndpoint:
+            editEndpoint_ = -1;
+            beginTextEntry(KeyboardFor::ServerEndpoint);
+            return;
+        case SheetRow::Kind::EditSeerrMode:
+            // A Seerr with its own login is set up in Settings, which is
+            // where the password lives.
+            editProfile_.seerrSetup = (editProfile_.seerrSetup == 0) ? 1 : 0;
+            return;
+        case SheetRow::Kind::EditSeerrAddress:
+            beginTextEntry(KeyboardFor::ServerSeerr, editProfile_.seerrUrl);
+            return;
+
+        case SheetRow::Kind::EditSignOut: {
+            const bool current = SameAddress(client_.serverUrl(),
+                                             editProfile_.url);
+            editProfile_.userName.clear();
+            keepEditedProfile();
+            if (current) {
+                pool_.submit([this] { client_.signOut(); });
+            }
+            toast("Signed out");
+            return;
+        }
+        case SheetRow::Kind::EditForget: {
+            const int at = editIndex_;
+            closeSheet();
+            forgetSavedServer(at);
+            return;
+        }
+        case SheetRow::Kind::EditDone:
+            keepEditedProfile();
+            closeSheet();
+            return;
+
+        default:
+            return;
+    }
 }
 
 void App::rebuildSidebar()
@@ -590,16 +1950,21 @@ void App::rebuildSidebar()
 
     sidebar_.push_back({ SidebarEntry::Kind::Home,   "Home",   "", 0 });
     sidebar_.push_back({ SidebarEntry::Kind::Search, "Search", "", 0 });
+
+    std::string musicId;
+    int musicCount = 0;
     for (const JfLibrary& library : libraries_) {
         sidebar_.push_back({ SidebarEntry::Kind::Library, library.name,
                              library.id, 0 });
+        if (library.collectionType != "music") continue;
+        ++musicCount;
+        musicId = library.id;
     }
-    // Settings and the service tabs are not in this list: they live in the
-    // fixed bar at the bottom of the sidebar.
+
+    musicLibraryId_ = (musicCount == 1) ? musicId : std::string();
+    haveMusic_      = musicCount > 0;
 }
 
-// The fixed bar at the bottom of the sidebar: one tab per service, then the
-// gear. Dimmed until selected.
 namespace {
 struct ServiceTab { MediaSource source; const char* label; Color color; };
 const ServiceTab kServiceTabs[] = {
@@ -618,15 +1983,13 @@ constexpr int kGearWidth       = 56;
 void App::switchSource(MediaSource source)
 {
     if (source == activeSource_) return;
-    // A tab with nothing behind it takes you to setting it up, rather than
-    // to an empty library.
     if (source == MediaSource::Jellyfin && !client_.signedIn()) {
         bottomBarFocused_ = false;
-        beginDiscovery();
+        showServers();
         return;
     }
     if (source == MediaSource::Seerr && !seerr_.configured()) {
-        if (!settings_.requestServerElsewhere && !seerrAutoTried_ &&
+        if (!settings_.requestServerByHand() && !seerrAutoTried_ &&
             client_.signedIn()) {
             toast("Looking for Seerr");
             tryRequestServerBesideJellyfin();
@@ -656,9 +2019,39 @@ void App::switchSource(MediaSource source)
     }
 }
 
+// What a library holds, for the queries that want telling. Filters2 returns
+// the genres of everything under a parent unless it is told which types are
+// being browsed, so a film library would otherwise offer genres that only
+// exist on albums.
+std::string App::browseItemTypes(const std::string& libraryId) const
+{
+    for (const JfLibrary& library : libraries_) {
+        if (library.id != libraryId) continue;
+        if (library.collectionType == "music")     return "MusicAlbum";
+        if (library.collectionType == "tvshows")   return "Series";
+        if (library.collectionType == "movies")    return "Movie";
+        break;
+    }
+    // A mixed or unlabeled library, where naming a type would hide things.
+    return std::string();
+}
+
+bool App::isMusicLibrary(const std::string& libraryId) const
+{
+    for (const JfLibrary& library : libraries_) {
+        if (library.id == libraryId) return library.collectionType == "music";
+    }
+    return false;
+}
+
 void App::openSidebarEntry(int index)
 {
+    if (textEntryOpen()) cancelTextEntry();
+
     if (index < 0 || index >= (int)sidebar_.size()) return;
+
+    musicOpen_ = (sidebar_[(size_t)index].kind == SidebarEntry::Kind::Library &&
+                  isMusicLibrary(sidebar_[(size_t)index].libraryId));
     libraryIndex_ = index;
 
     switch (sidebar_[index].kind) {
@@ -689,10 +2082,19 @@ void App::openSidebarEntry(int index)
             break;
         case SidebarEntry::Kind::Library:
             screen_ = Screen::Browse;
-            loadLibraryItems(index);
+            if (musicOpen_) {
+                musicSection_ = 0;
+                loadMusicSection(0, sidebar_[index].libraryId);
+            } else {
+                loadLibraryItems(index);
+            }
+            break;
+        case SidebarEntry::Kind::Music:
+            screen_ = Screen::Browse;
+            loadMusicSection(sidebar_[index].mode, sidebar_[index].libraryId);
             break;
         case SidebarEntry::Kind::Settings:
-            screen_ = Screen::Settings;
+            showSettings(Screen::Home);
             settingsRow_ = 1;   // 0 is the JELLYFIN heading
             break;
         case SidebarEntry::Kind::Services:
@@ -735,10 +2137,29 @@ void App::maybeLoadMore()
     if (!pageLoader_ || pageNext_ <= 0 || pageLoading_) return;
     if (items_.empty()) return;
 
-    // Two rows of headroom, so the fetch lands before the end does.
+    // Whichever is further down: what is on screen, or what has the
+    // focus. Scrolling does not move the focus, so it cannot be alone.
     const GridMetrics grid = gridMetrics();
+    int reach = itemIndex_;
+
+    if (curKind_ == LevelKind::Tracks) {
+        const int listBody = logicalH_ - kTopBarHeight - 24 - kHintBarHeight - 12;
+        const int header   = navStack_.empty() ? 0 : trackHeaderHeight();
+        const int lastRow  = (int)((gridScrollPx_ - header + listBody) /
+                                   kTrackRowHeight);
+        if (lastRow + 1 > reach) reach = lastRow + 1;
+    } else {
+        const int rowStride = grid.tileHeight + grid.gapY;
+        if (rowStride <= 0) return;
+        const int gridBody = logicalH_ - grid.originY - kHintBarHeight - 8;
+        const int lastRow  = (int)((gridScrollPx_ + gridBody) / rowStride);
+        const int seen     = (lastRow + 1) * grid.columns;
+        if (seen > reach) reach = seen;
+    }
+
+    // Two rows of headroom, so the fetch lands before the end does.
     const int trigger = (int)items_.size() - grid.columns * 2;
-    if (itemIndex_ < trigger) return;
+    if (reach < trigger) return;
 
     pageLoading_ = true;
     pageLoader_(pageNext_);
@@ -864,7 +2285,7 @@ void App::loadDiscover()
         for (const JfItem& item : chunk) {
             if (!item.artUrl.empty()) found.push_back(item);
         }
-        LOGF("[seerr] %s: %lu of %d", path.c_str(),
+        LOGV("[seerr] %s: %lu of %d", path.c_str(),
              (unsigned long)found.size(), info.totalResults);
         const int next = info.more() ? 2 : 0;
         // Filtered client side, so the server's total is not reachable.
@@ -899,7 +2320,15 @@ void App::rememberWindowSize()
     int w = 0, h = 0;
     SDL_GetWindowSize(window_, &w, &h);
     if (w < 640 || h < 480) return;
-    if (w == settings_.windowWidth && h == settings_.windowHeight) return;
+
+    // Where it was left, as well as how big, so reopening puts it back.
+    int x = 0, y = 0;
+    SDL_GetWindowPosition(window_, &x, &y);
+    const bool moved = (x != settings_.windowX || y != settings_.windowY);
+    settings_.windowX = x;
+    settings_.windowY = y;
+
+    if (!moved && w == settings_.windowWidth && h == settings_.windowHeight) return;
     settings_.windowWidth  = w;
     settings_.windowHeight = h;
     settings_.save();
@@ -907,6 +2336,49 @@ void App::rememberWindowSize()
 
 void App::updateLayoutSize()
 {
+#if BJ_HANDHELD
+    // Native density puts a 22 pixel face at a couple of millimetres, so
+    // lay out smaller and let the frame scale up.
+    {
+        int outW = 0, outH = 0;
+        SDL_GetRendererOutputSize(sdl_, &outW, &outH);
+        if (outW > 0 && outH > 0) {
+            // A fraction of a density-independent pixel, not a fixed
+            // count across: that ties text to pixels rather than size.
+            float ddpi = 0.0f, hdpi = 0.0f, vdpi = 0.0f;
+            float density = 2.0f;
+            if (SDL_GetDisplayDPI(0, &ddpi, &hdpi, &vdpi) == 0 && hdpi > 1.0f) {
+                density = hdpi / 160.0f;
+            }
+            // A device that reports something absurd should still be usable.
+            if (density < 1.0f) density = 1.0f;
+            if (density > 5.0f) density = 5.0f;
+
+            // Puts 22 unit body text near 15dp.
+            const float kUnitsPerDp = 1.47f;
+            const int shortSide = (outW < outH) ? outW : outH;
+            int units = (int)((shortSide / density) * kUnitsPerDp + 0.5f);
+            if (units < 440)  units = 440;
+            if (units > 1300) units = 1300;
+
+            if (outW < outH) {
+                SDL_RenderSetLogicalSize(sdl_, units, (outH * units) / outW);
+            } else {
+                SDL_RenderSetLogicalSize(sdl_, (outW * units) / outH, units);
+            }
+        }
+    }
+#elif !defined(__WIIU__) && !defined(_XBOX)
+    // Points, not pixels: a bigger window shows more of the library
+    // rather than the same amount larger. The scale below cuts text and
+    // artwork at what the display really is.
+    {
+        int winW = 0, winH = 0;
+        SDL_GetWindowSize(window_, &winW, &winH);
+        if (winW > 0 && winH > 0) SDL_RenderSetLogicalSize(sdl_, winW, winH);
+    }
+#endif
+
     // Zero without a logical size, which is the case off the Wii U.
     SDL_RenderGetLogicalSize(sdl_, &logicalW_, &logicalH_);
     if (logicalW_ <= 0 || logicalH_ <= 0) {
@@ -916,6 +2388,35 @@ void App::updateLayoutSize()
         logicalW_ = 1280;
         logicalH_ = 720;
     }
+
+    // Text and artwork are cut at the real pixel size, so a scaled up
+    // layout is still a sharp one.
+    int outW = 0, outH = 0;
+    SDL_GetRendererOutputSize(sdl_, &outW, &outH);
+    if (outH > 0 && logicalH_ > 0) {
+        const float scale = (float)outH / (float)logicalH_;
+        render_.setPixelScale(scale);
+        if (art_) art_->setPixelScale(scale);
+    }
+
+    sidebarWidth_ = logicalW_ / 4;
+    if (sidebarWidth_ > kSidebarWidthMax) sidebarWidth_ = kSidebarWidthMax;
+    if (sidebarWidth_ < kSidebarWidthMin) sidebarWidth_ = kSidebarWidthMin;
+
+#if BJ_HANDHELD
+    // Upright there is no room for both, so the sidebar becomes a drawer.
+    sidebarDocked_ = logicalW_ >= logicalH_;
+    if (!sidebarDocked_) {
+        sidebarWidth_ = (logicalW_ * 3) / 4;
+        if (sidebarWidth_ > kSidebarDrawerMax) sidebarWidth_ = kSidebarDrawerMax;
+    }
+#endif
+    if (sidebarDocked_) {
+        drawerOpen_ = false;
+        drawerPx_   = 0.0f;
+        sidebarX_   = 0;
+    }
+    contentLeft_ = sidebarDocked_ ? sidebarWidth_ : 0;
 }
 
 // Fetched together, so the home screen arrives complete.
@@ -926,21 +2427,39 @@ void App::loadHome()
     homeRows_.clear();
     homeRow_ = 0;
 
-    pool_.submit([this] {
+    // Read here rather than in the worker: the sidebar is this thread's.
+    std::vector<std::pair<std::string, std::string> > shelves;
+    for (const SidebarEntry& entry : sidebar_) {
+        if (entry.kind != SidebarEntry::Kind::Library) continue;
+        if (entry.libraryId.empty()) continue;
+        shelves.push_back(std::make_pair(entry.libraryId, entry.title));
+        if ((int)shelves.size() >= kHomeShelfMax) break;
+    }
+
+    pool_.submit([this, shelves] {
         std::string error;
         std::vector<HomeRow> rows;
 
         std::vector<JfItem> resume = client_.resumable(error);
-        if (!resume.empty()) rows.push_back({ "Continue Watching", resume, 0, 0 });
+        if (!resume.empty()) rows.push_back({ "Continue Watching", resume, 0 });
 
         std::vector<JfItem> next = client_.nextUp(error);
-        if (!next.empty()) rows.push_back({ "Next up", next, 0, 0 });
+        if (!next.empty()) rows.push_back({ "Next up", next, 0 });
 
-        std::vector<JfItem> latest = client_.recentlyAdded(error);
-        if (!latest.empty()) rows.push_back({ "Recently added", latest, 0, 0 });
+        for (size_t i = 0; i < shelves.size(); ++i) {
+            std::vector<JfItem> newest =
+                client_.recentlyAdded(error, kHomeShelfItems, shelves[i].first);
+            if (!newest.empty()) {
+                rows.push_back({ "Latest " + shelves[i].second, newest, 0 });
+            }
+        }
+        if (shelves.empty()) {
+            std::vector<JfItem> latest = client_.recentlyAdded(error);
+            if (!latest.empty()) rows.push_back({ "Recently added", latest, 0 });
+        }
 
         std::vector<JfItem> loved = client_.favorites(error);
-        if (!loved.empty()) rows.push_back({ "Favorites", loved, 0, 0 });
+        if (!loved.empty()) rows.push_back({ "Favorites", loved, 0 });
 
         LOGF("[home] %lu row(s)", (unsigned long)rows.size());
 
@@ -979,19 +2498,40 @@ void App::loadLibraries()
         }
         LOGF("[library] %lu librarie(s)%s%s", (unsigned long)libs.size(),
              error.empty() ? "" : " - ", error.c_str());
-        pool_.post([this, libs, error] {
+
+        // Asked here rather than on the way back: the answer is a request,
+        // and the main thread is drawing.
+        const bool signedOut = libs.empty() && !client_.sessionValid();
+
+        pool_.post([this, libs, error, signedOut] {
             libraries_    = libs;
             rebuildSidebar();
             libraryIndex_ = 0;
             if (libs.empty()) {
+                // An expired session answers with no libraries, which is
+                // indistinguishable from an empty one. Ask for the sign in
+                // rather than showing a library that looks broken.
+                if (signedOut) {
+                    JfSavedServer profile;
+                    for (const JfSavedServer& saved : savedServers_) {
+                        if (ProfileHas(saved, client_.serverUrl())) {
+                            profile = saved;
+                            break;
+                        }
+                    }
+                    if (profile.url.empty()) profile.url = client_.serverUrl();
+                    client_.releaseSession();
+                    showServers();
+                    toast("The server asked for a sign in again");
+                    connectTo(profile);
+                    return;
+                }
                 errorLine_  = error.empty() ? "This account has no libraries" : error;
                 statusLine_ = "Nothing to show";
                 return;
             }
             statusLine_.clear();
             tryRequestServerBesideJellyfin();
-            // Home, not the first library: that is where a half-watched
-            // episode is.
             openSidebarEntry(0);
         });
     });
@@ -1050,10 +2590,14 @@ void App::loadBrowseFilterOptions(const std::string& libraryId)
     browseFiltersFor_ = libraryId;
     browseFilters_ = JfFilterOptions();
 
-    pool_.submit([this, libraryId] {
+    // Read here rather than in the worker: the library list is this
+    // thread's.
+    const std::string types = browseItemTypes(libraryId);
+
+    pool_.submit([this, libraryId, types] {
         JfFilterOptions options;
         std::string error;
-        if (!client_.filterOptions(libraryId, options, error)) return;
+        if (!client_.filterOptions(libraryId, types, options, error)) return;
         pool_.post([this, options, libraryId] {
             if (browseFiltersFor_ != libraryId) return;
             browseFilters_ = options;
@@ -1195,6 +2739,8 @@ void App::drawBrowseMenu()
     for (int i = first; i < count && i - first < visible; ++i) {
         const int y = listTop + (i - first) * rowHeight;
         const bool focused = (i == browseMenuRow_);
+        noteZone({ panelX + 10, y - 4, panelW - 20, rowHeight - 4 },
+                 HitZone::Kind::MenuRow, i);
         if (focused) {
             render_.fillRoundedRect({ panelX + 10, y - 4, panelW - 20, rowHeight - 4 },
                                     8, Palette::PanelHi);
@@ -1322,7 +2868,7 @@ void App::loadLibraryItems(int sidebarIndex)
         int total = 0;
         std::vector<JfItem> fetched = client_.items(query, error, total);
 
-        LOGF("[library] %s: %lu item(s)%s%s", library.name.c_str(),
+        LOGV("[library] %s: %lu item(s)%s%s", library.name.c_str(),
              (unsigned long)fetched.size(),
              error.empty() ? "" : " - ", error.c_str());
         const int next = ((int)fetched.size() < total && !fetched.empty()) ? 2 : 0;
@@ -1413,6 +2959,8 @@ void App::enterItem(int itemIndex)
         return;
     }
 
+    if (openMusicItem(item, items_, itemIndex)) return;
+
     if (item.type == "Series") {
         pushCurrentLevel();
         loadSeasons(item.id, item.name);
@@ -1482,6 +3030,151 @@ void App::loadFolder(const std::string& folderId, const std::string& title)
     });
 }
 
+// A different endpoint per section, not one listing with a filter.
+void App::loadMusicSection(int section, const std::string& libraryId)
+{
+    const char* title = (section >= 0 && section < kMusicSectionCount)
+                      ? kMusicSections[section] : "Music";
+    const int requestId = beginGridLoad(title);
+    curParentId_ = libraryId;
+    curSeriesId_.clear();
+
+    switch (section) {
+        case 1: curKind_ = LevelKind::Artists;   break;
+        case 2: curKind_ = LevelKind::Genres;    break;
+        case 3: curKind_ = LevelKind::Playlists; break;
+        case 4: curKind_ = LevelKind::Tracks;    break;
+        default: curKind_ = LevelKind::Albums;   break;
+    }
+    const LevelKind kind = curKind_;
+
+    pool_.submit([this, kind, libraryId, requestId] {
+        std::string error;
+        int total = 0;
+        std::vector<JfItem> fetched;
+
+        if (kind == LevelKind::Artists) {
+            fetched = client_.albumArtists(libraryId, error, 0,
+                                           kLibraryPageSize, &total);
+        } else if (kind == LevelKind::Playlists) {
+            fetched = client_.playlists(error);
+            total = (int)fetched.size();
+        } else {
+            JfQuery q;
+            q.parentId  = libraryId;
+            q.recursive = true;
+            q.limit     = kLibraryPageSize;
+            if (kind == LevelKind::Genres) {
+                q.includeItemTypes = "MusicGenre";
+                q.recursive = false;
+            } else if (kind == LevelKind::Tracks) {
+                q.includeItemTypes = "Audio";
+                q.extraFields = "AlbumArtist,Album,AlbumId";
+            } else {
+                q.includeItemTypes = "MusicAlbum";
+                q.extraFields = "AlbumArtist";
+            }
+            fetched = client_.items(q, error, total);
+        }
+
+        const int next = ((int)fetched.size() < total && !fetched.empty()) ? 2 : 0;
+        pool_.post([this, fetched, error, requestId, next, total] {
+            firstPage(requestId, fetched, error, next, total);
+        });
+    });
+}
+
+void App::loadAlbumTracks(const JfItem& album)
+{
+    const std::string albumId = album.id;
+    const int requestId = resetGrid(LevelKind::Tracks, album.name);
+    curParentId_ = albumId;
+    curAlbum_    = album;
+
+    // The grid query carries a name and a cover and nothing else.
+    pool_.submit([this, albumId] {
+        JfItem full;
+        std::string error;
+        if (!client_.itemDetailsFull(albumId, full, error)) return;
+        pool_.post([this, full, albumId] {
+            if (curParentId_ == albumId) curAlbum_ = full;
+        });
+    });
+
+    pool_.submit([this, albumId, requestId] {
+        std::string error;
+        std::vector<JfItem> fetched = client_.albumTracks(albumId, error);
+        if (fetched.empty() && error.empty()) error = "No tracks here";
+        pool_.post([this, fetched, error, requestId] {
+            firstPage(requestId, fetched, error, 0, (int)fetched.size());
+        });
+    });
+}
+
+void App::loadPlaylistTracks(const JfItem& playlist)
+{
+    const int requestId = resetGrid(LevelKind::Tracks, playlist.name);
+    curParentId_ = playlist.id;
+    curAlbum_    = playlist;
+
+    const std::string playlistId = playlist.id;
+    pool_.submit([this, playlistId, requestId] {
+        std::string error;
+        std::vector<JfItem> fetched = client_.playlistItems(playlistId, error);
+        if (fetched.empty() && error.empty()) error = "Nothing on this playlist";
+        pool_.post([this, fetched, error, requestId] {
+            firstPage(requestId, fetched, error, 0, (int)fetched.size());
+        });
+    });
+}
+
+void App::loadArtistAlbums(const JfItem& artist)
+{
+    const int requestId = resetGrid(LevelKind::Albums, artist.name);
+    curParentId_.clear();
+
+    const std::string artistId = artist.id;
+    pool_.submit([this, artistId, requestId] {
+        std::string error;
+        int total = 0;
+        JfQuery q;
+        q.includeItemTypes = "MusicAlbum";
+        q.recursive  = true;
+        q.albumArtistIds = artistId;
+        q.sortBy     = "ProductionYear,SortName";
+        q.limit      = kLibraryPageSize;
+        q.extraFields = "AlbumArtist";
+        std::vector<JfItem> fetched = client_.items(q, error, total);
+        if (fetched.empty() && error.empty()) error = "Nothing by this artist";
+        pool_.post([this, fetched, error, requestId, total] {
+            firstPage(requestId, fetched, error, 0, total);
+        });
+    });
+}
+
+void App::loadGenreAlbums(const JfItem& genre)
+{
+    const int requestId = resetGrid(LevelKind::Albums, genre.name);
+    curParentId_.clear();
+
+    const std::string name = genre.name;
+    pool_.submit([this, name, requestId] {
+        std::string error;
+        int total = 0;
+        JfQuery q;
+        q.includeItemTypes = "MusicAlbum";
+        q.recursive  = true;
+        q.genres     = name;
+        q.limit      = kLibraryPageSize;
+        q.extraFields = "AlbumArtist";
+        std::vector<JfItem> fetched = client_.items(q, error, total);
+        if (fetched.empty() && error.empty()) error = "Nothing in this genre";
+        pool_.post([this, fetched, error, requestId, total] {
+            firstPage(requestId, fetched, error, 0, total);
+        });
+    });
+}
+
 void App::loadSeasons(const std::string& seriesId, const std::string& title)
 {
     const int requestId = resetGrid(LevelKind::Seasons, title);
@@ -1515,11 +3208,111 @@ void App::loadEpisodes(const std::string& seriesId, const std::string& seasonId,
     });
 }
 
+// Music opens into itself rather than onto a detail page. False for
+// anything that is not music, which is left to the caller.
+bool App::openMusicItem(const JfItem& item, const std::vector<JfItem>& list,
+                        int index)
+{
+    if (item.source != MediaSource::Jellyfin) return false;
+
+    if (IsTrack(item)) {
+        playQueue(list, index);
+        return true;
+    }
+
+    const bool album  = (item.type == "MusicAlbum");
+    const bool artist = (item.type == "MusicArtist" || item.type == "AlbumArtist");
+    const bool genre  = (item.type == "MusicGenre");
+    const bool list_  = (item.type == "Playlist");
+    if (!album && !artist && !genre && !list_) return false;
+
+    // Reachable from the home screen, which is not a level to come back to.
+    if (screen_ == Screen::Browse) pushCurrentLevel();
+    else                           navStack_.clear();
+    screen_ = Screen::Browse;
+
+    if (album)       loadAlbumTracks(item);
+    else if (artist) loadArtistAlbums(item);
+    else if (genre)  loadGenreAlbums(item);
+    else             loadPlaylistTracks(item);
+    return true;
+}
+
+void App::leaveDetail()
+{
+    if (!detailStack_.empty()) {
+        const JfItem back = detailStack_.back();
+        detailStack_.pop_back();
+        const std::vector<JfItem> keep = detailStack_;
+        openDetailItem(back);
+        detailStack_ = keep;
+        return;
+    }
+    screen_ = lastList_;
+}
+
 void App::openDetail(int itemIndex)
 {
     if (itemIndex < 0 || itemIndex >= (int)items_.size()) return;
-    detailItem_ = items_[itemIndex];
+    detailStack_.clear();
+    openDetailItem(items_[(size_t)itemIndex]);
+}
+
+
+// Only for a title the library does not have: owning it answers the
+// question already.
+void App::loadDetailWatch(const JfItem& item)
+{
+#if BJ_HAS_SERVICES
+    detailWatch_ = WatchAvailability();
+    detailWatchFor_.clear();
+
+    if (item.source != MediaSource::Seerr) return;
+    configureWatch();
+    if (!watch_.configured()) return;
+
+    std::string tmdbId = item.tmdbId;
+    if (tmdbId.empty()) {
+        // A Seerr id carries the TMDB one inside it.
+        std::string kind;
+        long long parsed = 0;
+        if (ParseSeerrItemId(item.id, kind, parsed)) {
+            tmdbId = bj::ToString(parsed);
+        }
+    }
+    if (tmdbId.empty()) return;
+
+    const std::string kind = (item.type == "Series") ? "tv" : "movie";
+    detailWatchFor_ = tmdbId;
+
+    pool_.submit([this, kind, tmdbId] {
+        WatchAvailability found;
+        std::string error;
+        if (!watch_.availability(kind, tmdbId, found, error)) {
+            LOGF("[watch] %s %s: %s", kind.c_str(), tmdbId.c_str(),
+                 error.c_str());
+            return;
+        }
+        pool_.post([this, found, tmdbId] {
+            if (detailWatchFor_ != tmdbId) return;
+            detailWatch_ = found;
+        });
+    });
+#else
+    (void)item;
+#endif
+}
+
+void App::openDetailItem(const JfItem& item)
+{
+    // The search field was still collecting keys behind this page, which
+    // ate the first press of Back.
+    if (textEntryOpen()) cancelTextEntry();
+    detailItem_ = item;
     screen_     = Screen::Detail;
+    detailSimilar_.clear();
+    detailScrollPx_ = 0.0f;
+    loadDetailWatch(item);
 
     // The grid query omits Overview, so fetch the full record now.
     const std::string itemId = detailItem_.id;
@@ -1529,13 +3322,42 @@ void App::openDetail(int itemIndex)
     long long tmdbId = 0;
     if (detailItem_.source == MediaSource::Seerr &&
         ParseSeerrItemId(itemId, mediaType, tmdbId)) {
-        pool_.submit([this, itemId, mediaType, tmdbId] {
+        // Whichever can answer: a request server proxies TMDB, a key
+        // asks it directly.
+        configureWatch();
+        const bool viaSeerr = seerr_.configured();
+        pool_.submit([this, itemId, mediaType, tmdbId, viaSeerr] {
             JfItem full;
             std::string error;
-            if (!seerr_.title(mediaType, tmdbId, full, error)) return;
+            const bool ok =
+                viaSeerr ? seerr_.title(mediaType, tmdbId, full, error)
+                         : watch_.title(mediaType, bj::ToString(tmdbId),
+                                        BJ_POSTER_WIDTH, full, error);
+            if (!ok) {
+                LOGF("[detail] %s %lld: %s", mediaType.c_str(),
+                     (long long)tmdbId, error.c_str());
+                return;
+            }
             pool_.post([this, full, itemId] {
                 if (screen_ == Screen::Detail && detailItem_.id == itemId) {
                     detailItem_ = full;
+                }
+            });
+        });
+
+        pool_.submit([this, itemId, mediaType, tmdbId, viaSeerr] {
+            std::string error;
+            std::vector<JfItem> like;
+            if (viaSeerr) {
+                like = seerr_.recommendations(mediaType, tmdbId, error);
+            } else {
+                watch_.recommendations(mediaType, bj::ToString(tmdbId),
+                                       BJ_POSTER_WIDTH, like, error);
+            }
+            if (like.empty()) return;
+            pool_.post([this, like, itemId] {
+                if (screen_ == Screen::Detail && detailItem_.id == itemId) {
+                    detailSimilar_ = like;
                 }
             });
         });
@@ -1549,6 +3371,51 @@ void App::openDetail(int itemIndex)
         pool_.post([this, full, itemId] {
             if (screen_ == Screen::Detail && detailItem_.id == itemId) {
                 detailItem_ = full;
+            }
+        });
+    });
+
+    // Its own request: a row at the foot of the page should not hold the
+    // page up. The library's answer and TMDB's are merged, playable first.
+    configureWatch();
+    const std::string outsideId = detailItem_.tmdbId;
+    const std::string kind = (detailItem_.type == "Series") ? "tv" : "movie";
+    const bool viaSeerr = seerr_.configured();
+    const bool viaTmdb  = watch_.complete();
+
+    pool_.submit([this, itemId, outsideId, kind, viaSeerr, viaTmdb] {
+        std::string error;
+        std::vector<JfItem> like = client_.similar(itemId, error);
+
+        if (!outsideId.empty() && (viaSeerr || viaTmdb)) {
+            std::vector<JfItem> wider;
+            if (viaSeerr) {
+                wider = seerr_.recommendations(kind, bj::ParseDigits(outsideId),
+                                               error);
+            } else {
+                watch_.recommendations(kind, outsideId, BJ_POSTER_WIDTH, wider,
+                                       error);
+            }
+            for (size_t i = 0; i < wider.size(); ++i) {
+                bool already = false;
+                for (size_t k = 0; k < like.size(); ++k) {
+                    // The library's copy wins: it can be played.
+                    if (!wider[i].tmdbId.empty() &&
+                        wider[i].tmdbId == like[k].tmdbId) { already = true; break; }
+                    if (wider[i].name == like[k].name &&
+                        wider[i].productionYear == like[k].productionYear) {
+                        already = true;
+                        break;
+                    }
+                }
+                if (!already) like.push_back(wider[i]);
+            }
+        }
+
+        if (like.empty()) return;
+        pool_.post([this, like, itemId] {
+            if (screen_ == Screen::Detail && detailItem_.id == itemId) {
+                detailSimilar_ = like;
             }
         });
     });
@@ -1574,6 +3441,28 @@ void App::startPlayback(const JfItem& item, bool fromStart)
 
     playingItem_ = item;
     player_.reset(new Player());
+
+    // A track is not a short film. No demuxer, no video decoder, no seeking,
+    // and the server hands over the file rather than transcoding it.
+    if (IsTrack(item)) {
+        std::string audioError;
+        if (!player_->openAudio(client_, item.id,
+                                (double)item.runtimeSeconds(), audioError)) {
+            toast(audioError.empty() ? "Could not start this track" : audioError);
+            player_.reset();
+            return;
+        }
+        screen_ = Screen::Playing;
+        endHandled_ = false;
+        controlsUntilMs_ = 0;
+        lastProgressReportMs_ = Platform::NowMs();
+        // No demuxing either way, so the server calls it a direct stream.
+        client_.reportPlaybackStart(item.id, std::string(),
+                                    JellyfinClient::PlayMethod::DirectStream);
+        loadLyrics(item);
+        LOGF("[music] playing %s", item.name.c_str());
+        return;
+    }
 
     // Pick up where the server says this was left, unless asked not to.
     const double startSeconds = fromStart ? 0.0 : (double)item.resumeSeconds();
@@ -1615,20 +3504,43 @@ void App::startPlayback(const JfItem& item, bool fromStart)
     statDrawMs_ = statPresentSumMs_ = 0.0;
     statLastLogMs_ = 0;
     lastProgressReportMs_ = Platform::NowMs();
-    client_.reportPlaybackStart(item.id);
+    client_.reportPlaybackStart(item.id, playPlan_.playSessionId,
+                                currentPlayMethod());
     LOGF("[player] opening %s at up to %dp", item.name.c_str(), height);
 #if defined(_XBOX) && !defined(_XENON)
     Platform::LogMemory("before playback");
 #endif
 }
 
+// What the server is actually doing for this stream. The dashboard and
+// every reporting plugin read this, so reporting a transcode that is not
+// happening misleads all of them.
+JellyfinClient::PlayMethod App::currentPlayMethod() const
+{
+    if (player_ && player_->audioOnly()) {
+        return JellyfinClient::PlayMethod::DirectStream;
+    }
+    if (playPlan_.directPlay) return JellyfinClient::PlayMethod::DirectPlay;
+    // Uncapped, the URL asks for a stream copy and the server remuxes rather
+    // than re-encodes, which is a direct stream by Jellyfin's reckoning. A
+    // height cap is what actually puts the encoder to work.
+    const int cap = settings_.playbackHeight;
+    return (cap <= 0) ? JellyfinClient::PlayMethod::DirectStream
+                      : JellyfinClient::PlayMethod::Transcode;
+}
+
 void App::stopPlayback()
 {
     if (!player_) return;
+    if (!publishedTrackId_.empty()) {
+        publishedTrackId_.clear();
+        Platform::PlaybackStopped();
+    }
 
     // Absolute position in the film: a resumed stream starts partway in.
     const double position = player_->startOffsetSeconds() + player_->positionSeconds();
-    client_.reportPlaybackStopped(playingItem_.id, (int64_t)(position * 10000000.0));
+    client_.reportPlaybackStopped(playingItem_.id, playPlan_.playSessionId,
+                                  (int64_t)(position * 10000000.0));
 
     player_->close();
     player_.reset();
@@ -1676,6 +3588,385 @@ void App::applyPendingSeek()
     startPlayback(target, false);
 }
 
+// ------------------------------------------------------------------ music
+
+void App::playQueue(const std::vector<JfItem>& tracks, int from)
+{
+    queue_ = tracks;
+    queueOrder_.clear();
+    for (size_t i = 0; i < queue_.size(); ++i) queueOrder_.push_back((int)i);
+
+    if (queueShuffle_ && queue_.size() > 1) {
+        // The track that was picked stays first; the rest are dealt out
+        // behind it, so shuffling from a song does not skip that song.
+        uint32_t seed = (uint32_t)Platform::NowMs();
+        for (size_t i = queueOrder_.size() - 1; i > 0; --i) {
+            seed = seed * 1664525u + 1013904223u;
+            const size_t j = seed % (uint32_t)(i + 1);
+            std::swap(queueOrder_[i], queueOrder_[j]);
+        }
+        for (size_t i = 0; i < queueOrder_.size(); ++i) {
+            if (queueOrder_[i] != from) continue;
+            std::swap(queueOrder_[0], queueOrder_[i]);
+            break;
+        }
+        queuePos_ = 0;
+    } else {
+        queuePos_ = (from >= 0 && from < (int)queue_.size()) ? from : 0;
+    }
+
+    if (queue_.empty()) return;
+    startPlayback(queue_[(size_t)queueOrder_[(size_t)queuePos_]], true);
+}
+
+// False at the end of the queue, which stops playback rather than looping.
+bool App::advanceQueue(int step)
+{
+    if (queue_.empty()) return false;
+
+    int next = queuePos_ + step;
+    if (next < 0) next = queueRepeat_ ? (int)queue_.size() - 1 : 0;
+    if (next >= (int)queue_.size()) {
+        if (!queueRepeat_) return false;
+        next = 0;
+    }
+    queuePos_ = next;
+    // Only a track someone asked for takes the screen: the next one in a
+    // queue should not pull them off whatever they are reading.
+    const Screen was = screen_;
+    startPlayback(queue_[(size_t)queueOrder_[(size_t)queuePos_]], true);
+    if (was != Screen::Playing) screen_ = was;
+    return true;
+}
+
+void App::drawNowPlaying()
+{
+    const int bodyTop    = kTopBarHeight + 16;
+    const int bodyBottom = logicalH_ -
+        (hintBarShown() ? kHintBarHeight + 16 : 20);
+    const int room       = bodyBottom - bodyTop;
+    const bool sideBySide = logicalW_ > logicalH_;
+
+    const bool touch      = SchemeIsTouch(inputScheme_);
+    const int  smallSide  = touch ? 78 : 52;
+    const int  bigSide    = touch ? 104 : 68;
+
+    const int stackBelow = 26 + 56 + 46 + 18 + 52 + bigSide + 26;
+    // Reserved before the block is placed, or it centers against nothing.
+    const int panelWanted = kQueueRowHeight * 4 + 30;
+
+    int cover, coverX, coverY, columnX, columnW, columnTop;
+    if (sideBySide) {
+        cover = room;
+        if (cover > logicalW_ / 3) cover = logicalW_ / 3;
+        coverX    = 72;
+        coverY    = bodyTop + (room - cover) / 2;
+        columnX   = coverX + cover + 56;
+        columnW   = logicalW_ - columnX - 72;
+        const int spare = room - stackBelow - panelWanted;
+        columnTop = bodyTop + (spare > 0 ? spare / 2 : 0);
+    } else {
+        const int margin = 48;
+        cover = logicalW_ - margin * 2;
+        const int tallest = room - stackBelow - panelWanted;
+        if (cover > tallest) cover = tallest;
+        coverX    = (logicalW_ - cover) / 2;
+        coverY    = bodyTop + 16;
+        columnX   = margin;
+        columnW   = logicalW_ - margin * 2;
+        columnTop = coverY + cover + 36;
+    }
+    if (cover < 96) cover = 96;
+    if (coverY < bodyTop) coverY = bodyTop;
+    if (columnTop < bodyTop) columnTop = bodyTop;
+
+    const SDL_Rect box = { coverX, coverY, cover, cover };
+    render_.fillRoundedRect(box, 12, Palette::Panel);
+    const bool ownArt = playingItem_.albumId.empty();
+    const std::string artId = ownArt ? playingItem_.id : playingItem_.albumId;
+    if (SDL_Texture* tex = art_->get(artId,
+                                     ownArt ? playingItem_.primaryTag : std::string(),
+                                     cover, cover)) {
+        render_.drawTextureCover(tex, box);
+    }
+
+    const Align align = sideBySide ? Align::Left : Align::Center;
+    const int textX = sideBySide ? columnX : logicalW_ / 2;
+    int y = columnTop;
+
+    if (!playingItem_.album.empty()) {
+        render_.drawTextClipped(playingItem_.album, textX, y, columnW,
+                                FontSize::Small, Palette::TextDim, align);
+        y += 26;
+    }
+    render_.drawTextClipped(playingItem_.name, textX, y, columnW,
+                            FontSize::Huge, Palette::Text, align);
+    y += 56;
+    if (!playingItem_.albumArtist.empty()) {
+        render_.drawTextClipped(playingItem_.albumArtist, textX, y, columnW,
+                                FontSize::Title, Palette::AccentWarm, align);
+        y += 46;
+    }
+
+    y += 18;
+
+    const double position = player_ ? player_->positionSeconds() : 0.0;
+    const double duration = (double)playingItem_.runtimeSeconds();
+
+    auto clock = [](double seconds) {
+        if (seconds < 0) seconds = 0;
+        const int total = (int)seconds;
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "%d:%02d", total / 60, total % 60);
+        return std::string(buf);
+    };
+
+    const SDL_Rect track = { columnX, y, columnW, 6 };
+    // A 6 pixel bar is not a target, so the zone is the band around it.
+    if (player_ && player_->audioSeekable()) {
+        noteZone({ track.x, track.y - 24, track.w, 54 }, HitZone::Kind::Seek, 0);
+    }
+    render_.fillRoundedRect(track, 3, Palette::PanelHi);
+    if (duration > 0.0) {
+        SDL_Rect filled = track;
+        const double fraction = position / duration;
+        filled.w = (int)(track.w * (fraction > 1.0 ? 1.0 : fraction) + 0.5);
+        if (filled.w > 0) render_.fillRoundedRect(filled, 3, Palette::Accent);
+    }
+    render_.drawText(clock(position), track.x, y + 14, FontSize::Small,
+                     Palette::TextDim);
+    if (duration > 0.0) {
+        render_.drawText(clock(duration - position).insert(0, "-"),
+                         track.x + track.w, y + 14, FontSize::Small,
+                         Palette::TextDim, Align::Right);
+    }
+    y += 52;
+
+    const bool paused = player_ && player_->paused();
+    struct Control {
+        const char* label;
+        const char* icon;
+        Action      action;
+        bool        primary;
+        bool        on;
+    };
+    const Control controls[] = {
+        { "Shuffle", Icon::Shuffle,  Action::Options,  false, queueShuffle_ },
+        { "Prev",    Icon::Previous, Action::PageUp,   false, false },
+        { paused ? "Play" : "Pause", paused ? Icon::Play : Icon::Pause,
+                                     Action::Accept,   true,  false },
+        { "Next",    Icon::Next,     Action::PageDown, false, false },
+        { "Repeat",  Icon::Repeat,   Action::Refresh,  false, queueRepeat_  },
+    };
+
+    const int small = smallSide;
+    const int big   = bigSide;
+    const int gap   = 14;
+    // Square with a glyph, wide enough for the word without one.
+    auto controlWidth = [&](const Control& c) {
+        const int side = c.primary ? big : small;
+        if (c.icon) return side;
+        return render_.textWidth(c.label, FontSize::Small) + 34;
+    };
+
+    int width = -gap;
+    for (const Control& c : controls) width += controlWidth(c) + gap;
+    // Under the bar on a wide screen, centered under everything on a narrow.
+    int x = sideBySide ? columnX : (logicalW_ - width) / 2;
+    if (x < 20) x = 20;
+
+    const int glyph = small - 16;
+
+    for (const Control& c : controls) {
+        const int w = controlWidth(c);
+        const int h = c.primary ? big : small;
+        const SDL_Rect button = { x, y + (big - h) / 2, w, h };
+        if (hasPointer()) noteZone(button, c.action);
+        drawTransportButton(button, c.icon, c.label, c.primary, c.on,
+                            c.primary ? glyph + 16 : glyph);
+        x += w + gap;
+    }
+
+    const int panelTop = y + big + 26;
+    if (nowPlayingPanel_ == NowPlayingPanel::Lyrics) {
+        drawLyrics(columnX, panelTop, columnW, bodyBottom - 22);
+    } else {
+        drawQueuePanel(columnX, panelTop, columnW, bodyBottom - 22);
+    }
+    // Two dots, so it is clear there is something the other way. Drawn for a
+    // pad as well: up and down reach it there.
+    if (!lyrics_.empty() || queue_.size() > 1) {
+        drawPanelDots(sideBySide ? columnX + columnW / 2 : logicalW_ / 2,
+                      bodyBottom - 12);
+    }
+
+    drawSeekFlash();
+}
+
+// Follows the clock where the file carries timings, scrolls where not.
+void App::drawLyrics(int x, int top, int width, int bottom)
+{
+    const int lineHeight = render_.lineHeight(FontSize::Body) + 10;
+    const int visible = (bottom - top) / lineHeight;
+    if (visible < 3) return;
+
+    const double position = player_ ? player_->positionSeconds() : 0.0;
+
+    // Timed files are in order, so this is a walk rather than a search.
+    int current = -1;
+    for (size_t i = 0; i < lyrics_.size(); ++i) {
+        if (lyrics_[i].start < 0.0 || lyrics_[i].start > position) break;
+        current = (int)i;
+    }
+
+    // A third of the way down, leaving room to read ahead.
+    int first = (current < 0) ? 0 : current - visible / 3;
+    if (first > (int)lyrics_.size() - visible) first = (int)lyrics_.size() - visible;
+    if (first < 0) first = 0;
+
+    for (int i = first; i < (int)lyrics_.size(); ++i) {
+        const int y = top + (i - first) * lineHeight;
+        if (y + lineHeight > bottom) break;
+
+        const bool sung = (i == current);
+        render_.drawTextClipped(lyrics_[(size_t)i].text, x, y, width,
+                                FontSize::Body,
+                                sung ? Palette::Text : Palette::TextDim);
+    }
+}
+
+void App::loadLyrics(const JfItem& track)
+{
+    lyrics_.clear();
+    lyricsForId_   = track.id;
+    queueScrollPx_ = 0.0f;
+
+    const std::string itemId = track.id;
+    const int requestId = ++lyricsRequestId_;
+    pool_.submit([this, itemId, requestId] {
+        std::vector<JellyfinClient::JfLyricLine> found = client_.lyrics(itemId);
+        pool_.post([this, found, requestId] {
+            if (requestId != lyricsRequestId_) return;
+            lyrics_ = found;
+        });
+    });
+}
+
+void App::drawQueuePanel(int x, int top, int width, int bottom)
+{
+    if (queue_.size() < 2) return;
+
+    constexpr int kRowHeight = kQueueRowHeight;
+    if (bottom - top < kRowHeight * 2 + 30) return;   // no room worth using
+
+    render_.drawText("Playlist", x, top, FontSize::Small, Palette::TextDim);
+    {
+        char place[64];
+        std::snprintf(place, sizeof(place), "%d of %lu", queuePos_ + 1,
+                      (unsigned long)queue_.size());
+        render_.drawText(place, x + width, top, FontSize::Small,
+                         Palette::TextDim, Align::Right);
+    }
+    top += 26;
+
+    const SDL_Rect clip = { x - 8, top, width + 16, bottom - top };
+    clipZones(&clip);
+
+    const int total = (int)queue_.size() - 1;
+    const float maxScroll =
+        (float)std::max(0, total * kRowHeight - (bottom - top));
+    if (queueScrollPx_ > maxScroll) queueScrollPx_ = maxScroll;
+
+    int drawn = 0;
+    for (int i = 0; i < (int)queue_.size(); ++i) {
+        if (i == queuePos_) continue;
+
+        const int rowY = top + drawn * kRowHeight - (int)queueScrollPx_;
+        ++drawn;
+        if (rowY + kRowHeight < top) continue;
+        if (rowY > bottom) break;
+
+        const JfItem& track = queue_[(size_t)queueOrder_[(size_t)i]];
+        const SDL_Rect row = { x, rowY, width, kRowHeight - 4 };
+        if (SchemeIsTouch(inputScheme_)) {
+            noteZone(row, HitZone::Kind::QueueRow, i);
+        }
+        if (isPressed(row)) {
+            render_.fillRoundedRect(row, kButtonRadius, Palette::PanelHi);
+        }
+
+        // Behind or ahead, which is what tells someone where they are.
+        const Color ink = (i < queuePos_) ? Palette::PanelHi : Palette::TextDim;
+
+        const int lengthW = 60;
+        render_.drawTextClipped(track.name, x + 12, rowY + 8,
+                                width - lengthW - 28, FontSize::Body, ink);
+        const int seconds = track.runtimeSeconds();
+        if (seconds > 0) {
+            char length[16];
+            std::snprintf(length, sizeof(length), "%d:%02d",
+                          seconds / 60, seconds % 60);
+            render_.drawText(length, x + width - 12, rowY + 10, FontSize::Small,
+                             ink, Align::Right);
+        }
+    }
+
+    clipZones(nullptr);
+}
+
+void App::drawPanelDots(int cx, int y)
+{
+    const bool lyrics = (nowPlayingPanel_ == NowPlayingPanel::Lyrics);
+    for (int i = 0; i < 2; ++i) {
+        const SDL_Rect dot = { cx - 11 + i * 14, y, 7, 7 };
+        render_.fillRoundedRect(dot, 3,
+            (i == (lyrics ? 1 : 0)) ? Palette::Accent : Palette::PanelHi);
+    }
+}
+
+void App::handleNowPlayingAction(Action action)
+{
+    switch (action) {
+        case Action::Accept:
+            if (player_) player_->setPaused(!player_->paused());
+            return;
+        case Action::Right:
+            if (player_) player_->seekAudio(player_->positionSeconds() + 10.0);
+            return;
+        case Action::Left:
+            if (player_) player_->seekAudio(player_->positionSeconds() - 10.0);
+            return;
+        case Action::PageDown:
+            if (!advanceQueue(1)) { stopPlayback(); screen_ = lastList_; }
+            return;
+        case Action::PageUp:
+            advanceQueue(-1);
+            return;
+        case Action::Options:
+            queueShuffle_ = !queueShuffle_;
+            toast(queueShuffle_ ? "Shuffle on" : "Shuffle off");
+            return;
+        case Action::Refresh:
+            queueRepeat_ = !queueRepeat_;
+            toast(queueRepeat_ ? "Repeat on" : "Repeat off");
+            return;
+        case Action::Up:
+        case Action::Down:
+            // The only way to the other panel without a finger to swipe.
+            if (lyrics_.empty() && queue_.size() < 2) return;
+            nowPlayingPanel_ = (nowPlayingPanel_ == NowPlayingPanel::Queue)
+                             ? NowPlayingPanel::Lyrics
+                             : NowPlayingPanel::Queue;
+            return;
+        case Action::Back:
+            stopPlayback();
+            screen_ = lastList_;
+            return;
+        default:
+            return;
+    }
+}
+
 // The end of an episode leads into the next one.
 void App::handlePlaybackEnded()
 {
@@ -1688,6 +3979,13 @@ void App::handlePlaybackEnded()
     const std::string finishedId = finished.id;
     pool_.submit([this, finishedId] { client_.markPlayed(finishedId, true); });
     detailItem_.played = true;
+
+    if (IsTrack(finished)) {
+        if (advanceQueue(1)) return;
+        stopPlayback();
+        screen_ = lastList_;
+        return;
+    }
 
     if (finished.seriesId.empty()) {
         // A film: back to where it was started from.
@@ -1767,8 +4065,6 @@ bool App::updateVideoTexture()
     const Nv12Frame& frame = currentVideoFrame_;
 
 #ifdef __WIIU__
-    // The GPU samples this frame during drawPlayer, so there is nothing to
-    // convert or upload here.
     if (gx2Ready_) {
         ++statFrames_;
         const uint64_t now = Platform::NowMs();
@@ -1824,10 +4120,10 @@ bool App::updateVideoTexture()
         if (!SDL_ISPIXELFORMAT_FOURCC(format) &&
             SDL_PixelFormatEnumToMasks(format, &bpp, &rMask, &gMask, &bMask, &aMask)) {
             videoBytes_ = PixelBytesFromMasks(rMask, gMask, bMask, aMask);
-            LOGF("[player] pixel bytes r=%d g=%d b=%d a=%d",
+            LOGV("[player] pixel bytes r=%d g=%d b=%d a=%d",
                  videoBytes_.r, videoBytes_.g, videoBytes_.b, videoBytes_.a);
         }
-        LOGF("[player] %d video textures of %dx%d, %s",
+        LOGV("[player] %d video textures of %dx%d, %s",
              kVideoTextureCount, frame.width, frame.height,
              videoUploadsYuv_ ? "YUV planes, GPU converts"
 #if defined(BJ_VIDEO_YUY2)
@@ -1903,8 +4199,6 @@ bool App::updateVideoTexture()
     videoTexture_ = target;
     const uint64_t unlockEnd = Platform::NowMs();
 
-    // Convert is the color conversion alone; upload is what lock and unlock
-    // cost around it, which on this renderer includes tiling the result.
     statConvertMs_ += (double)(convertEnd - convertStart);
     statUploadMs_  += (double)(unlockEnd - convertEnd);
     ++statFrames_;
@@ -1913,9 +4207,7 @@ bool App::updateVideoTexture()
     return true;
 }
 
-// Averages of what the last couple of seconds cost per frame. Both are what
-// the main thread spent: convert is the color conversion, upload is what
-// getting the result into a texture cost around it.
+// Per frame, over the last couple of seconds, on the main thread.
 void App::logPlaybackStats()
 {
     // The console reopens the log for every line.
@@ -1926,8 +4218,7 @@ void App::logPlaybackStats()
     if (statLastLogMs_ == 0) statLastLogMs_ = now;
     if (now - statLastLogMs_ < 2000) return;
 
-    // Frames is what reached the screen; loops is how fast the main thread
-    // went round, and one overrunning 16.7ms costs a whole vblank.
+    // A loop overrunning 16.7ms costs a whole vblank.
     const int loops = statLoops_ > 0 ? statLoops_ : 1;
     const int decMs = player_ ? player_->takeDecodeMs() : 0;
     const int decFr = player_ ? player_->takeDecodeFrames() : 0;
@@ -1959,9 +4250,808 @@ void App::signOut()
             items_.clear();
             art_->clear();
             toast("Signed out");
-            beginDiscovery();
+            showServers();
         });
     });
+}
+
+// ---------------------------------------------------------------- pointer
+
+// Or a row scrolled off the top keeps a tap target in the title bar.
+void App::clipZones(const SDL_Rect* clip)
+{
+    zoneClipped_ = (clip != nullptr);
+    if (clip) {
+        zoneClip_ = *clip;
+        SDL_RenderSetClipRect(sdl_, clip);
+        return;
+    }
+    // Never null: the original Xbox backend only reprograms the scissor when
+    // the rectangle itself changes, so clearing it that way leaves the last
+    // one in force and everything after it draws into a box.
+    const SDL_Rect whole = { 0, 0, logicalW_, logicalH_ };
+    SDL_RenderSetClipRect(sdl_, &whole);
+}
+
+void App::pushZone(const HitZone& zone)
+{
+    if (!zoneClipped_) { zonesBuilding_.push_back(zone); return; }
+
+    SDL_Rect visible;
+    if (!SDL_IntersectRect(&zone.rect, &zoneClip_, &visible)) return;
+    HitZone clipped = zone;
+    clipped.rect = visible;
+    zonesBuilding_.push_back(clipped);
+}
+
+void App::noteZone(const SDL_Rect& rect, Action action)
+{
+    HitZone zone;
+    zone.rect   = rect;
+    zone.kind   = HitZone::Kind::Action;
+    zone.action = action;
+    pushZone(zone);
+}
+
+void App::noteZone(const SDL_Rect& rect, HitZone::Kind kind, int index)
+{
+    HitZone zone;
+    zone.rect  = rect;
+    zone.kind  = kind;
+    zone.index = index;
+    pushZone(zone);
+}
+
+const HitZone* App::zoneAt(int x, int y) const
+{
+    for (const HitZone& zone : zones_) {
+        if (x >= zone.rect.x && x < zone.rect.x + zone.rect.w &&
+            y >= zone.rect.y && y < zone.rect.y + zone.rect.h) {
+            return &zone;
+        }
+    }
+    return nullptr;
+}
+
+void App::toLogical(int windowX, int windowY, int* outX, int* outY) const
+{
+    // Where a logical size is set, SDL has already mapped the event into
+    // it, so SDL_RenderWindowToLogical would convert it a second time.
+    int logicalW = 0, logicalH = 0;
+    SDL_RenderGetLogicalSize(sdl_, &logicalW, &logicalH);
+    if (logicalW > 0 && logicalH > 0) {
+        *outX = windowX;
+        *outY = windowY;
+        return;
+    }
+
+    // Without one, drawing happens in output pixels while the event carries
+    // window points, and on a high density display those are not the same.
+    int winW = 0, winH = 0, outW = 0, outH = 0;
+    SDL_GetWindowSize(window_, &winW, &winH);
+    SDL_GetRendererOutputSize(sdl_, &outW, &outH);
+    *outX = winW > 0 ? windowX * outW / winW : windowX;
+    *outY = winH > 0 ? windowY * outH / winH : windowY;
+}
+
+namespace {
+
+// Far enough that it was meant as a drag, not a tap that wandered.
+constexpr int kDragSlopPx = 16;
+
+}  // namespace
+
+void App::scrollSidebarBy(float pixels)
+{
+    if (sidebar_.empty()) return;
+    constexpr float kRowPitch = 62.0f;
+
+    // The upper clamp lives in the draw, where the row count is known.
+    sidebarDragPx_ += pixels;
+    while (sidebarDragPx_ >= kRowPitch) {
+        sidebarDragPx_ -= kRowPitch;
+        ++sidebarScroll_;
+    }
+    while (sidebarDragPx_ <= -kRowPitch) {
+        sidebarDragPx_ += kRowPitch;
+        --sidebarScroll_;
+    }
+    if (sidebarScroll_ < 0) sidebarScroll_ = 0;
+    focusAdrift_ = true;
+}
+
+// Whichever list the current screen scrolls.
+void App::scrollBy(float pixels)
+{
+    const int bodyHeight = logicalH_ - kTopBarHeight - kHintBarHeight - 16;
+
+    if (screen_ == Screen::Detail) {
+        detailScrollPx_ += pixels;
+        clampDetailScroll();
+        return;
+    }
+
+    if (screen_ == Screen::Home) {
+        int total = 0;
+        for (size_t r = 0; r < homeRows_.size(); ++r) total += homeRowHeight(r);
+        const float maxScroll =
+            (float)(total > bodyHeight ? total - bodyHeight : 0);
+
+        homeScrollTargetPx_ += pixels;
+        if (homeScrollTargetPx_ > maxScroll) homeScrollTargetPx_ = maxScroll;
+        if (homeScrollTargetPx_ < 0.0f)      homeScrollTargetPx_ = 0.0f;
+        homeScrollPx_ = homeScrollTargetPx_;
+        focusAdrift_ = true;
+        return;
+    }
+
+    if (screen_ == Screen::Playing) {
+        queueScrollPx_ += pixels;
+        if (queueScrollPx_ < 0.0f) queueScrollPx_ = 0.0f;
+        return;
+    }
+
+    if (screen_ == Screen::Profile) {
+        if (picker_ != PickerFor::None) {
+            pickerScrollPx_ += pixels;
+            if (pickerScrollPx_ > pickerMaxScrollPx_) {
+                pickerScrollPx_ = pickerMaxScrollPx_;
+            }
+            if (pickerScrollPx_ < 0.0f) pickerScrollPx_ = 0.0f;
+            return;
+        }
+        profileScrollPx_ += pixels;
+        if (profileScrollPx_ > profileMaxScrollPx_) {
+            profileScrollPx_ = profileMaxScrollPx_;
+        }
+        if (profileScrollPx_ < 0.0f) profileScrollPx_ = 0.0f;
+        return;
+    }
+
+    if (screen_ == Screen::Servers) {
+        if (sheet_ != ServerSheet::None) {
+            sheetScrollPx_ += pixels;
+            if (sheetScrollPx_ > sheetMaxScrollPx_) {
+                sheetScrollPx_ = sheetMaxScrollPx_;
+            }
+            if (sheetScrollPx_ < 0.0f) sheetScrollPx_ = 0.0f;
+            return;
+        }
+        serversScrollPx_ += pixels;
+        if (serversScrollPx_ > serversMaxScrollPx_) {
+            serversScrollPx_ = serversMaxScrollPx_;
+        }
+        if (serversScrollPx_ < 0.0f) serversScrollPx_ = 0.0f;
+        focusAdrift_ = true;
+        return;
+    }
+
+    if (screen_ == Screen::Settings) {
+        // From the last frame: one row wraps, so the height is not known
+        // until it has been laid out once.
+        settingsScrollPx_ += pixels;
+        if (settingsScrollPx_ > settingsMaxScrollPx_) {
+            settingsScrollPx_ = settingsMaxScrollPx_;
+        }
+        if (settingsScrollPx_ < 0.0f) settingsScrollPx_ = 0.0f;
+        focusAdrift_ = true;
+        return;
+    }
+
+    if (screen_ == Screen::Browse && onSearchScreen()) {
+        searchScrollPx_ += pixels;
+        if (searchScrollPx_ > searchMaxScrollPx_) {
+            searchScrollPx_ = searchMaxScrollPx_;
+        }
+        if (searchScrollPx_ < 0.0f) searchScrollPx_ = 0.0f;
+        return;
+    }
+
+    if (screen_ != Screen::Browse || items_.empty()) return;
+
+    if (curKind_ == LevelKind::Tracks) {
+        const int listBody = logicalH_ - kTopBarHeight - 24 - kHintBarHeight - 12;
+        const int header   = navStack_.empty() ? 0 : trackHeaderHeight();
+        const float maxScroll = (float)std::max(
+            0, header + (int)items_.size() * kTrackRowHeight - listBody);
+
+        gridScrollTargetPx_ += pixels;
+        if (gridScrollTargetPx_ > maxScroll) gridScrollTargetPx_ = maxScroll;
+        if (gridScrollTargetPx_ < 0.0f)      gridScrollTargetPx_ = 0.0f;
+        gridScrollPx_ = gridScrollTargetPx_;
+        focusAdrift_ = true;
+        maybeLoadMore();
+        return;
+    }
+
+    const GridMetrics g = gridMetrics();
+    const int rowStride = g.tileHeight + g.gapY;
+    if (rowStride <= 0) return;
+    const int totalRows = ((int)items_.size() + g.columns - 1) / g.columns;
+    const int gridBody  = logicalH_ - g.originY - kHintBarHeight - 8;
+    const float maxScroll =
+        std::max(0.0f, (float)(totalRows * rowStride - gridBody));
+
+    gridScrollTargetPx_ += pixels;
+    if (gridScrollTargetPx_ > maxScroll) gridScrollTargetPx_ = maxScroll;
+    if (gridScrollTargetPx_ < 0.0f)      gridScrollTargetPx_ = 0.0f;
+    // No easing: a list that lags behind a finger feels broken.
+    gridScrollPx_ = gridScrollTargetPx_;
+    focusAdrift_ = true;
+    maybeLoadMore();
+}
+
+void App::realignFocus()
+{
+    focusAdrift_ = false;
+
+    if (!sidebar_.empty() && sidebarVisibleRows_ > 0) {
+        const int last = std::min(sidebarScroll_ + sidebarVisibleRows_ - 1,
+                                  (int)sidebar_.size() - 1);
+        if (libraryIndex_ < sidebarScroll_) libraryIndex_ = sidebarScroll_;
+        if (libraryIndex_ > last)           libraryIndex_ = last;
+    }
+
+    if (screen_ == Screen::Home) {
+        int top = 0;
+        for (size_t r = 0; r < homeRows_.size(); ++r) {
+            const int height = homeRowHeight(r);
+            if ((float)(top + height) > homeScrollPx_) {
+                homeRow_ = (int)r;
+                break;
+            }
+            top += height;
+        }
+        return;
+    }
+
+    if (screen_ == Screen::Servers) {
+        const std::vector<ServerRow> rows = serverRows();
+        const size_t count = std::min(serversRowTop_.size(), rows.size());
+        for (size_t i = 0; i < count; ++i) {
+            if (rows[i].kind == ServerRow::Kind::Heading) continue;
+            const float bottom =
+                (float)(serversRowTop_[i] + serversRowHeight_[i]);
+            if (bottom > serversScrollPx_) { serversRow_ = (int)i; break; }
+        }
+        return;
+    }
+
+    if (screen_ == Screen::Settings) {
+        const std::vector<SettingsEntry> rows = settingsRows();
+        const size_t count = std::min(settingsRowTop_.size(), rows.size());
+        for (size_t i = 0; i < count; ++i) {
+            if (rows[i].action == SettingAction::Heading) continue;
+            if (rows[i].action == SettingAction::DiagnosticsNote) continue;
+            const float bottom =
+                (float)(settingsRowTop_[i] + settingsRowHeight_[i]);
+            if (bottom > settingsScrollPx_) { settingsRow_ = (int)i; break; }
+        }
+        return;
+    }
+
+    if (screen_ != Screen::Browse || items_.empty()) return;
+
+    if (curKind_ == LevelKind::Tracks) {
+        const int header = navStack_.empty() ? 0 : trackHeaderHeight();
+        const int row = ((int)gridScrollPx_ - header + kTrackRowHeight - 1)
+                        / kTrackRowHeight;
+        itemIndex_ = std::min(std::max(row, 0), (int)items_.size() - 1);
+        return;
+    }
+
+    const GridMetrics g = gridMetrics();
+    const int rowStride = g.tileHeight + g.gapY;
+    if (rowStride <= 0) return;
+    const int row = (int)(gridScrollPx_ / rowStride);
+    // Keeps the column, so moving up and down a grid does not wander sideways.
+    const int index = row * g.columns + (itemIndex_ % g.columns);
+    itemIndex_ = std::min(index, (int)items_.size() - 1);
+}
+
+void App::showSettings(Screen from)
+{
+    // Or the last screen's field draws over this one.
+    if (textEntryOpen()) cancelTextEntry();
+    settingsFrom_     = from;
+    screen_           = Screen::Settings;
+    settingsRow_      = 0;
+    settingsScrollPx_ = 0.0f;
+    focusAdrift_      = false;
+    sidebarFocused_   = false;
+    bottomBarFocused_ = false;
+    drawerOpen_       = false;
+}
+
+void App::revealSettingsRow()
+{
+    if (settingsRow_ < 0) return;
+    if ((size_t)settingsRow_ >= settingsRowTop_.size()) return;
+    if (settingsViewHeight_ <= 0) return;
+
+    const float top    = (float)settingsRowTop_[(size_t)settingsRow_];
+    const float bottom = top + (float)settingsRowHeight_[(size_t)settingsRow_];
+
+    if (top < settingsScrollPx_) settingsScrollPx_ = top;
+    if (bottom > settingsScrollPx_ + (float)settingsViewHeight_) {
+        settingsScrollPx_ = bottom - (float)settingsViewHeight_;
+    }
+    if (settingsScrollPx_ > settingsMaxScrollPx_) {
+        settingsScrollPx_ = settingsMaxScrollPx_;
+    }
+    if (settingsScrollPx_ < 0.0f) settingsScrollPx_ = 0.0f;
+}
+
+bool App::handlePointer(const SDL_Event& event)
+{
+    if (event.type == SDL_MOUSEWHEEL) {
+        // A trackpad sends fractions, and a slow sideways swipe rounds to
+        // zero on the integer fields. Precise values arrived in SDL 2.0.18;
+        // no console here has a trackpad, so the old path is fine for them.
+#if SDL_VERSION_ATLEAST(2, 0, 18)
+        float wheelX = event.wheel.preciseX;
+        float wheelY = event.wheel.preciseY;
+#else
+        float wheelX = (float)event.wheel.x;
+        float wheelY = (float)event.wheel.y;
+#endif
+        if (event.wheel.direction == SDL_MOUSEWHEEL_FLIPPED) {
+            wheelX = -wheelX;
+            wheelY = -wheelY;
+        }
+
+        // Sideways over a row moves the row; everything else moves the page.
+        if (std::abs(wheelX) > std::abs(wheelY)) {
+            int windowX = 0, windowY = 0;
+            SDL_GetMouseState(&windowX, &windowY);
+            int x = 0, y = 0;
+            toLogical(windowX, windowY, &x, &y);
+            const int key = shelfAt(x, y);
+            if (key >= 0) {
+                Shelf& shelf = shelves_[key];
+                shelf.offset -= wheelX * 40.0f;
+                if (shelf.offset < 0.0f) shelf.offset = 0.0f;
+                if (shelf.offset > shelf.maxOffset) shelf.offset = shelf.maxOffset;
+                shelf.velocity = 0.0f;
+                return true;
+            }
+        }
+        scrollBy(-wheelY * 80.0f);
+        return true;
+    }
+
+    if (event.type == SDL_MOUSEBUTTONDOWN) {
+        if (event.button.button != SDL_BUTTON_LEFT) return false;
+        toLogical(event.button.x, event.button.y, &pointerX_, &pointerY_);
+        pointerLastX_  = pointerX_;
+        pointerLastY_  = pointerY_;
+        pointerDown_   = true;
+        pointerDrag_   = false;
+        pointerDownMs_ = Platform::NowMs();
+
+        const HitZone* zone = zoneAt(pointerX_, pointerY_);
+        pressed_ = (zone != nullptr);
+        if (pressed_) pressedRect_ = zone->rect;
+        pointerOnSeek_ = zone && zone->kind == HitZone::Kind::Seek;
+        if (pointerOnSeek_) pointerSeekBar_ = zone->rect;
+
+        // Above the fixed bar, or a drag fights the service tabs.
+        pointerOnSidebar_ =
+            (sidebarDocked_ || drawerOpen_) &&
+            pointerX_ < sidebarX_ + sidebarWidth_ && pointerY_ > kTopBarHeight &&
+            pointerY_ < logicalH_ - kHintBarHeight - kBottomBarHeight;
+
+        edgeSwipe_ = !sidebarDocked_ && !drawerOpen_ &&
+                     pointerX_ < kEdgeSwipePx && pointerY_ > kTopBarHeight;
+
+        pointerShelf_ = drawerOpen_ ? -1 : shelfAt(pointerX_, pointerY_);
+        if (pointerShelf_ >= 0) shelves_[pointerShelf_].velocity = 0.0f;
+        sidebarDragPx_ = 0.0f;
+        return true;
+    }
+
+    if (event.type == SDL_MOUSEMOTION) {
+        if (!pointerDown_) return false;
+        int x = 0, y = 0;
+        toLogical(event.motion.x, event.motion.y, &x, &y);
+
+        const int movedX = x - pointerX_;
+        const int movedY = y - pointerY_;
+        if (!pointerDrag_ &&
+            (movedX * movedX + movedY * movedY) > kDragSlopPx * kDragSlopPx) {
+            pointerDrag_ = true;
+            // Settled once, so a wandering thumb cannot change it midway.
+            pointerAxis_ = (std::abs(movedX) > std::abs(movedY))
+                         ? DragAxis::Horizontal : DragAxis::Vertical;
+        }
+        // The content follows the finger, so dragging up scrolls down.
+        if (pointerDrag_) {
+            // Once it is a drag it is no longer a press on anything.
+            pressed_ = false;
+            if (pointerAxis_ == DragAxis::Horizontal && pointerShelf_ >= 0 &&
+                !edgeSwipe_) {
+                Shelf& shelf = shelves_[pointerShelf_];
+                const float moved = (float)(pointerLastX_ - x);
+                shelf.offset += moved;
+                if (shelf.offset < 0.0f) shelf.offset = 0.0f;
+                if (shelf.offset > shelf.maxOffset) shelf.offset = shelf.maxOffset;
+                shelf.velocity = moved;
+            } else if (pointerAxis_ == DragAxis::Horizontal && edgeSwipe_) {
+                float at = (float)x;
+                if (at < 0.0f) at = 0.0f;
+                if (at > (float)sidebarWidth_) at = (float)sidebarWidth_;
+                drawerPx_ = at;
+            } else if (pointerAxis_ == DragAxis::Vertical) {
+                if (pointerOnSidebar_) scrollSidebarBy((float)(pointerLastY_ - y));
+                else                   scrollBy((float)(pointerLastY_ - y));
+            }
+        }
+        pointerLastX_ = x;
+        pointerLastY_ = y;
+        return true;
+    }
+
+    if (event.type == SDL_MOUSEBUTTONUP) {
+        if (event.button.button != SDL_BUTTON_LEFT) return false;
+        const bool wasDrag = pointerDrag_;
+        const DragAxis axis = pointerAxis_;
+        pointerDown_      = false;
+        pointerDrag_      = false;
+        pointerOnSidebar_ = false;
+        pressed_          = false;
+        pointerAxis_      = DragAxis::Unknown;
+
+        int x = 0, y = 0;
+        toLogical(event.button.x, event.button.y, &x, &y);
+
+        if (edgeSwipe_) {
+            edgeSwipe_ = false;
+            if (wasDrag && axis == DragAxis::Horizontal) {
+                drawerOpen_ = drawerPx_ > (float)sidebarWidth_ / 3.0f;
+                return true;
+            }
+        }
+
+        // Pushed back the way it came.
+        if (drawerOpen_ && wasDrag && axis == DragAxis::Horizontal &&
+            x - pointerX_ < -60) {
+            drawerOpen_ = false;
+            return true;
+        }
+
+        if (pointerShelf_ >= 0 && wasDrag && axis == DragAxis::Horizontal) {
+            pointerShelf_ = -1;
+            return true;
+        }
+        pointerShelf_ = -1;
+
+        if (wasDrag && axis == DragAxis::Horizontal &&
+            screen_ == Screen::Playing && player_ && player_->audioOnly()) {
+            const int moved = x - pointerX_;
+            if (moved < -60) nowPlayingPanel_ = NowPlayingPanel::Lyrics;
+            if (moved >  60) nowPlayingPanel_ = NowPlayingPanel::Queue;
+            return true;
+        }
+
+        if (pointerOnSeek_) {
+            pointerOnSeek_ = false;
+            pointerLastX_  = x;
+            HitZone seek;
+            seek.rect = pointerSeekBar_;
+            seek.kind = HitZone::Kind::Seek;
+            tapZone(seek);
+            return true;
+        }
+        if (wasDrag) return true;
+        useInputScheme(InputScheme::Touch);
+        if (const HitZone* zone = zoneAt(x, y)) {
+            tapZone(*zone);
+            return true;
+        }
+
+        // A mis-tap in a gutter should not navigate.
+        if (screen_ != Screen::Playing || !player_) return true;
+
+        // The middle is left alone, so the first tap of a jump is not
+        // also a pause.
+        constexpr uint64_t kDoubleTapMs = 400;
+        const uint64_t now  = Platform::NowMs();
+        const int      edge = logicalW_ / 3;
+        const int      side = (x < edge) ? -1 : (x > logicalW_ - edge) ? 1 : 0;
+        const bool doubled = side != 0 && side == lastTapSide_ &&
+                             now - lastTapMs_ < kDoubleTapMs;
+        lastTapMs_   = now;
+        lastTapSide_ = doubled ? 0 : side;   // a third tap starts over
+
+        if (doubled) {
+            if (player_->audioOnly()) {
+                player_->seekAudio(player_->positionSeconds() + side * 10);
+            } else {
+                seekBy(side * 10);
+            }
+            seekFlashSide_    = side;
+            seekFlashUntilMs_ = now + 600;
+            controlsUntilMs_  = now + 4000;
+            return true;
+        }
+
+        const bool showing = player_->paused() || now < controlsUntilMs_;
+        if (showing && side == 0) handleAction(Action::Accept);
+        else                      controlsUntilMs_ = now + 4000;
+        return true;
+    }
+
+    return false;
+}
+
+// Moves the focus, then does what Accept would, so nothing below has to
+// know about touch.
+void App::tapZone(const HitZone& zone)
+{
+    focusAdrift_ = false;
+
+    switch (zone.kind) {
+        case HitZone::Kind::Action:
+            handleAction(zone.action);
+            return;
+
+        case HitZone::Kind::Tile:
+            sidebarFocused_   = false;
+            bottomBarFocused_ = false;
+            if (zone.index < (int)items_.size()) itemIndex_ = zone.index;
+            handleAction(Action::Accept);
+            return;
+
+        case HitZone::Kind::SearchTile: {
+            const int row = zone.index / 1000;
+            const int col = zone.index % 1000;
+            if (row >= (int)searchRows_.size()) return;
+            sidebarFocused_   = false;
+            bottomBarFocused_ = false;
+            searchOnField_ = false;
+            searchRow_     = row;
+            searchRows_[(size_t)row].focus = col;
+            handleSearchAction(Action::Accept);
+            return;
+        }
+
+        case HitZone::Kind::HomeTile: {
+            const int row = zone.index / 1000;
+            const int col = zone.index % 1000;
+            if (row >= (int)homeRows_.size()) return;
+            sidebarFocused_   = false;
+            bottomBarFocused_ = false;
+            homeRow_ = row;
+            homeRows_[(size_t)row].focus = col;
+            handleAction(Action::Accept);
+            return;
+        }
+
+        case HitZone::Kind::Menu:
+            drawerOpen_ = !drawerOpen_;
+            return;
+
+        case HitZone::Kind::TextField:
+            if (textEntryOpen()) {
+                // Dismissed by the device's own gesture. Bring it back.
+                SDL_StartTextInput();
+                return;
+            }
+            // Nothing was being typed into, so the tap is asking to start.
+            if (screen_ == Screen::Browse && onSearchScreen()) {
+                beginTextEntry(KeyboardFor::Search, searchAsked_);
+            } else {
+                beginTextEntry(keyboardFor_, searchTerm_);
+            }
+            return;
+
+        case HitZone::Kind::TextDone:
+            commitTextEntry();
+            return;
+
+        case HitZone::Kind::TextCancel:
+            cancelTextEntry();
+            return;
+
+        case HitZone::Kind::SheetRow: {
+            // A swatch carries its own choice in the low digits.
+            const std::vector<SheetRow> rows = sheetRows();
+            const int at     = zone.index / 100;
+            const int choice = zone.index % 100;
+            if (at < 0 || at >= (int)rows.size()) return;
+            sheetRow_ = at;
+            if (rows[(size_t)at].kind == SheetRow::Kind::EditFace) {
+                editProfile_.face = choice;
+                return;
+            }
+            if (rows[(size_t)at].kind == SheetRow::Kind::EditTint) {
+                editProfile_.tint = choice;
+                return;
+            }
+            activateSheetRow(rows[(size_t)at]);
+            return;
+        }
+
+        case HitZone::Kind::Trailer:
+#if BJ_HAS_BROWSER
+            // Handed to the system, which knows what a YouTube link is and
+            // we do not. Guarded rather than merely unreachable: the 360's
+            // SDL does not export SDL_OpenURL at all, so naming it here is
+            // a link error even on a path nothing can take.
+            if (!detailItem_.trailerUrl.empty() &&
+                SDL_OpenURL(detailItem_.trailerUrl.c_str()) != 0) {
+                toast("Nothing here can open that link");
+            }
+#endif
+            return;
+
+        case HitZone::Kind::SimilarTile:
+            if (zone.index >= 0 && zone.index < (int)detailSimilar_.size()) {
+                const JfItem next = detailSimilar_[(size_t)zone.index];
+                detailStack_.push_back(detailItem_);
+                openDetailItem(next);
+            }
+            return;
+
+        case HitZone::Kind::WatchOn: {
+#if BJ_HAS_SERVICES && BJ_HAS_BROWSER
+            if (zone.index < 0 ||
+                zone.index >= (int)detailWatch_.offers.size()) {
+                return;
+            }
+            const WatchOffer& offer = detailWatch_.offers[(size_t)zone.index];
+
+            // Nothing in the URL comes from the availability data.
+            // Unknown services fall back to the JustWatch page, which is
+            // the link their terms want used.
+            std::string where = ServiceSearchUrl(offer.provider,
+                                                 detailItem_.name);
+            if (where.empty()) where = detailWatch_.link;
+            if (where.empty()) {
+                toast("No way through to " + offer.provider.name);
+                return;
+            }
+            if (SDL_OpenURL(where.c_str()) != 0) {
+                toast("Nothing here can open that");
+            }
+#endif
+            return;
+        }
+
+        case HitZone::Kind::LookUp: {
+#if BJ_HAS_BROWSER
+            if (detailItem_.tmdbId.empty()) return;
+            const std::string kind =
+                (detailItem_.type == "Series") ? "tv" : "movie";
+            const std::string where = "https://www.themoviedb.org/" + kind +
+                                      "/" + detailItem_.tmdbId;
+            if (SDL_OpenURL(where.c_str()) != 0) {
+                toast("Nothing here can open that");
+            }
+#endif
+            return;
+        }
+
+        case HitZone::Kind::Account:
+            showProfile(screen_);
+            return;
+
+        case HitZone::Kind::ProfileRow:
+            profileRow_ = zone.index;
+            handleProfileAction(Action::Accept);
+            return;
+
+        case HitZone::Kind::PickerRow:
+            if (zone.index < 0) {
+                pickerAll_ = true;
+                return;
+            }
+            pickerRow_ = zone.index;
+            handlePickerAction(Action::Accept);
+            return;
+
+        case HitZone::Kind::EditServer:
+            openEditSheet(zone.index);
+            return;
+
+        case HitZone::Kind::MiniPlayer:
+            if (!player_ || !player_->audioOnly()) return;
+            drawerOpen_ = false;
+            screen_     = Screen::Playing;
+            return;
+
+        case HitZone::Kind::MiniToggle:
+            if (!player_) return;
+            player_->setPaused(!player_->paused());
+            return;
+
+        case HitZone::Kind::Scrim:
+            drawerOpen_ = false;
+            return;
+
+        case HitZone::Kind::Sidebar:
+            bottomBarFocused_ = false;
+            sidebarFocused_   = true;
+            // Picking somewhere to go is also finishing with the drawer.
+            drawerOpen_ = false;
+            openSidebarEntry(zone.index);
+            return;
+
+        case HitZone::Kind::Service:
+            // These live inside the drawer, so choosing one finishes
+            // with it.
+            drawerOpen_       = false;
+            sidebarFocused_   = false;
+            bottomBarFocused_ = true;
+            // Negative is the server row, which sits above the tabs.
+            if (zone.index < 0) {
+                bottomRow_ = 0;
+            } else {
+                bottomRow_ = 1;
+                bottomTab_ = zone.index;
+            }
+            handleServiceTabs(Action::Accept);
+            return;
+
+        case HitZone::Kind::SettingRow:
+            sidebarFocused_   = false;
+            bottomBarFocused_ = false;
+            settingsRow_ = zone.index;
+            handleAction(Action::Accept);
+            return;
+
+        case HitZone::Kind::MenuRow:
+            // Only one menu is ever open, and each keeps its own row.
+            if (playerMenuOpen_) playerMenuRow_ = zone.index;
+            else                 browseMenuRow_ = zone.index;
+            handleAction(Action::Accept);
+            return;
+
+        case HitZone::Kind::ServerRow:
+            serversRow_ = zone.index;
+            handleServersAction(Action::Accept);
+            return;
+
+        case HitZone::Kind::QueueRow:
+            if (zone.index >= 0 && zone.index < (int)queue_.size()) {
+                queuePos_ = zone.index;
+                startPlayback(queue_[(size_t)queueOrder_[(size_t)queuePos_]],
+                              true);
+            }
+            return;
+
+        case HitZone::Kind::MusicTab:
+            sidebarFocused_   = false;
+            bottomBarFocused_ = false;
+            musicSection_ = zone.index;
+            navStack_.clear();
+            loadMusicSection(musicSection_, musicLibraryId_);
+            return;
+
+        case HitZone::Kind::Key:
+            keyRow_ = zone.index / 100;
+            keyCol_ = zone.index % 100;
+            handleAction(Action::Accept);
+            return;
+
+        case HitZone::Kind::Seek: {
+            const double duration = playingItem_.runtimeSeconds();
+            if (!player_ || duration <= 0.0 || zone.rect.w <= 0) return;
+            float across = (float)(pointerLastX_ - zone.rect.x) /
+                           (float)zone.rect.w;
+            if (across < 0.0f) across = 0.0f;
+            if (across > 1.0f) across = 1.0f;
+
+            if (player_->audioOnly()) {
+                player_->seekAudio(across * duration);
+                return;
+            }
+            const double now = player_->startOffsetSeconds() +
+                               player_->positionSeconds();
+            seekBy((int)(across * duration - now));
+            return;
+        }
+    }
 }
 
 // ----------------------------------------------------------------- input
@@ -1977,7 +5067,9 @@ Action App::translate(const SDL_Event& event) const
             case SDLK_LEFT:   case SDLK_a: return Action::Left;
             case SDLK_RIGHT:  case SDLK_d: return Action::Right;
             case SDLK_RETURN: case SDLK_SPACE: return Action::Accept;
-            case SDLK_ESCAPE: case SDLK_BACKSPACE: return Action::Back;
+            // AC_BACK is Android's own back gesture and the TV remote's.
+            case SDLK_ESCAPE: case SDLK_BACKSPACE:
+            case SDLK_AC_BACK: return Action::Back;
             case SDLK_TAB:    return Action::Menu;
             case SDLK_r:      return Action::Refresh;
             case SDLK_x:      return Action::Options;
@@ -2014,7 +5106,7 @@ Action App::translate(const SDL_Event& event) const
 void App::openController(int deviceIndex)
 {
     if (!SDL_IsGameController(deviceIndex)) {
-        LOGF("[input] %d: \"%s\" has no mapping, ignoring",
+        LOGV("[input] %d: \"%s\" has no mapping, ignoring",
              deviceIndex, SDL_JoystickNameForIndex(deviceIndex));
         return;
     }
@@ -2040,8 +5132,6 @@ void App::closeController(SDL_JoystickID which)
 // Once immediately, then repeating after a pause.
 void App::pumpHeldDirection()
 {
-    // The stick wins when both are pushed, since it is the one being held
-    // deliberately.
     const Action current = (stickDirection_ != Action::None) ? stickDirection_
                                                              : dpadDirection_;
 
@@ -2064,59 +5154,99 @@ void App::pumpHeldDirection()
     }
 }
 
+// Only the handheld build asks: only there does back mean leave.
+bool App::atRootScreen() const
+{
+    if (drawerOpen_ || textEntryOpen()) return false;
+    switch (screen_) {
+        case Screen::Servers:
+            // A panel over the list is a step to unwind first.
+            return sheet_ == ServerSheet::None;
+        case Screen::Connecting:
+            return true;
+#if BJ_HANDHELD
+        // Home is the only root on a phone: Back from a library goes there
+        // rather than quitting from halfway in.
+        case Screen::Home:
+            return true;
+        case Screen::Browse:
+            return false;
+#else
+        case Screen::Home:
+            // The sidebar is the last stop before the door.
+            return sidebarFocused_;
+        case Screen::Browse:
+            return navStack_.empty() && sidebarFocused_ && !browseMenuOpen_;
+#endif
+        default:
+            return false;
+    }
+}
+
 void App::handleAction(Action action)
 {
     if (action == Action::Quit) { running_ = false; return; }
     if (action == Action::None) return;
 
+    // Back unwinds whatever is on top before it unwinds the page: the drawer
+    // first, then anything being typed into, then the screen itself.
+    if (action == Action::Back && drawerOpen_) {
+        drawerOpen_ = false;
+        return;
+    }
+
+    // A raised keyboard owns the buttons, whatever screen raised it. Left
+    // to each screen, the ones that ask for a server address get missed.
+    if (keyboardOpen_) { handleKeyboardAction(action); return; }
+
+    // The device's own keyboard has no row of buttons for this, so back
+    // means put the field away rather than leave the page under it.
+    if (typingDirect_ && action == Action::Back) { cancelTextEntry(); return; }
+
+    // A drag left the focus off screen. Carry on from what is visible
+    // rather than hauling the list back.
+    if (focusAdrift_) {
+        switch (action) {
+            case Action::Up:
+            case Action::Down:
+            case Action::Left:
+            case Action::Right:
+            case Action::PageUp:
+            case Action::PageDown:
+                realignFocus();
+                break;
+            default:
+                break;
+        }
+    }
+
+#if BJ_HANDHELD
+    // Back is trapped, so the only way out has to be named here.
+    if (action == Action::Back && atRootScreen()) {
+        running_ = false;
+        return;
+    }
+#endif
+
     switch (screen_) {
         case Screen::Connecting:
             if (action == Action::Accept && !errorLine_.empty()) startup();
             break;
-        case Screen::Welcome:      handleWelcomeAction(action); break;
-        case Screen::ServerSelect: handleServerSelectAction(action); break;
-        case Screen::SignIn:
-            if (action == Action::Back) { client_.quickConnectCancel(); beginDiscovery(); }
-            else if (action == Action::Accept && quickConnectCode_.empty()) {
-                beginSignIn(client_.serverUrl());
-            }
-            break;
+        case Screen::Servers:      handleServersAction(action); break;
         case Screen::Home:     handleHomeAction(action); break;
         case Screen::Settings: handleSettingsAction(action); break;
+        case Screen::Profile:  handleProfileAction(action);  break;
         case Screen::About:
             if (action == Action::Back || action == Action::Accept) {
                 screen_ = Screen::Settings;
             }
             break;
-        case Screen::Browse:
-            if (keyboardOpen_) handleKeyboardAction(action);
-            else               handleBrowseAction(action);
-            break;
+        case Screen::Browse:   handleBrowseAction(action); break;
         case Screen::Detail: handleDetailAction(action); break;
-        case Screen::Playing: handlePlayerAction(action); break;
-    }
-}
-
-void App::handleServerSelectAction(Action action)
-{
-    if (discovering_) return;
-
-    switch (action) {
-        case Action::Up:
-            if (!servers_.empty() && serverIndex_ > 0) --serverIndex_;
+        case Screen::Playing:
+            if (player_ && player_->audioOnly()) handleNowPlayingAction(action);
+            else                                 handlePlayerAction(action);
             break;
-        case Action::Down:
-            // One past the end is the manual entry row.
-            if (serverIndex_ < (int)servers_.size()) ++serverIndex_;
-            break;
-        case Action::Refresh:
-            beginDiscovery();
-            break;
-        case Action::Accept:
-            if (serverIndex_ >= (int)servers_.size()) { beginManualServer(); break; }
-            beginSignIn(servers_[serverIndex_].address);
-            break;
-        default: break;
     }
 }
 
@@ -2157,13 +5287,13 @@ void App::switchServer()
             items_.clear();
             homeRows_.clear();
             art_->clear();
-            beginDiscovery();
+            showServers();
         });
     });
 }
 
-// Sidebar up and down. `canLeave` is false where there is nothing to the
-// right to move into. True when the action was the sidebar's.
+// `canLeave` is false where there is nothing to the right. True when the
+// action was the sidebar's.
 bool App::handleSidebarNav(Action action, bool canLeave)
 {
     if (!sidebarFocused_) return false;
@@ -2235,8 +5365,7 @@ bool App::handleServiceTabs(Action action)
             } else if (bottomTab_ == lastTab) {
                 bottomBarFocused_ = false;
                 sidebarFocused_   = false;
-                screen_      = Screen::Settings;
-                settingsRow_ = 0;
+                showSettings(Screen::Home);
             } else {
                 switchSource(kServiceTabs[bottomTab_].source);
             }
@@ -2248,14 +5377,15 @@ bool App::handleServiceTabs(Action action)
 
 void App::handleSettingsAction(Action action)
 {
-    if (keyboardOpen_) { handleKeyboardAction(action); return; }
     if (!seerrCode_.empty() && action == Action::Back) {
         seerrCode_.clear();
         seerr_.quickConnectCancel();
         return;
     }
-    if (handleServiceTabs(action)) return;
-    if (handleSidebarNav(action, true)) return;
+    if (client_.signedIn()) {
+        if (handleServiceTabs(action)) return;
+        if (handleSidebarNav(action, true)) return;
+    }
 
     const std::vector<SettingsEntry> rows = settingsRows();
     const int count = (int)rows.size();
@@ -2269,12 +5399,15 @@ void App::handleSettingsAction(Action action)
     switch (action) {
         case Action::Up:
             settingsRow_ = nextSettingsRow(rows, settingsRow_, -1);
+            revealSettingsRow();
             return;
         case Action::Down:
             settingsRow_ = nextSettingsRow(rows, settingsRow_, 1);
+            revealSettingsRow();
             return;
         case Action::Left:
         case Action::Back:
+            if (settingsFrom_ == Screen::Servers) { showServers(); return; }
             sidebarFocused_ = true;
             return;
         case Action::Accept:
@@ -2284,6 +5417,10 @@ void App::handleSettingsAction(Action action)
     }
 
     switch (rows[(size_t)settingsRow_].action) {
+        case SettingAction::Profile:
+            showProfile(Screen::Settings);
+            break;
+
         case SettingAction::JellyfinServer:
             switchServer();
             break;
@@ -2301,22 +5438,33 @@ void App::handleSettingsAction(Action action)
             break;
 
         case SettingAction::RequestAlongside:
-            if (!settings_.requestServerElsewhere) {
+            if (settings_.requestSetup == Settings::RequestSetup::Automatic) {
                 // Already the choice, so this means look again.
                 seerrAutoTried_ = false;
                 tryRequestServerBesideJellyfin();
                 toast("Looking for Seerr beside Jellyfin");
                 break;
             }
-            settings_.requestServerElsewhere = false;
+            settings_.requestSetup = Settings::RequestSetup::Automatic;
             settings_.save();
             seerrAutoTried_ = false;
             tryRequestServerBesideJellyfin();
             break;
 
+        case SettingAction::RequestPaired:
+            if (settings_.requestSetup == Settings::RequestSetup::Paired) break;
+            settings_.requestSetup = Settings::RequestSetup::Paired;
+            settings_.save();
+            // Whatever was found beside the library is not the one they mean.
+            seerr_.signOut();
+            seerr_.setServer("");
+            seerrAutoTried_ = true;
+            rebuildSidebar();
+            break;
+
         case SettingAction::RequestElsewhere:
-            if (settings_.requestServerElsewhere) break;
-            settings_.requestServerElsewhere = true;
+            if (settings_.requestSetup == Settings::RequestSetup::Manual) break;
+            settings_.requestSetup = Settings::RequestSetup::Manual;
             settings_.save();
             // What was found beside the library is not the one they mean.
             seerr_.signOut();
@@ -2425,9 +5573,14 @@ void App::handleSettingsAction(Action action)
             break;
         }
 
+        case SettingAction::VideoAudioWhenLocked:
+            settings_.videoAudioWhenLocked = !settings_.videoAudioWhenLocked;
+            settings_.save();
+            break;
         case SettingAction::Diagnostics:
             settings_.diagnostics = !settings_.diagnostics;
             settings_.save();
+            Log::SetVerbose(settings_.diagnostics);
             if (!settings_.diagnostics) showDebug_ = false;
             break;
 
@@ -2472,9 +5625,11 @@ void App::handleHomeAction(Action action)
             break;
         case Action::Up:
             if (homeRow_ > 0) --homeRow_;
+            clampHomeScroll();
             break;
         case Action::Down:
             if (homeRow_ + 1 < (int)homeRows_.size()) ++homeRow_;
+            clampHomeScroll();
             break;
         case Action::PageUp:
             row.focus = (row.focus > homeColumns()) ? row.focus - homeColumns() : 0;
@@ -2489,33 +5644,33 @@ void App::handleHomeAction(Action action)
             break;
         case Action::Accept:
             if (row.focus < (int)row.items.size()) {
-                const JfItem& item = row.items[row.focus];
-                if (item.isFolder && item.type == "Series") {
-                    detailItem_ = item;
-                    screen_ = Screen::Detail;
-                } else {
-                    detailItem_ = item;
-                    screen_ = Screen::Detail;
-                }
+                const JfItem item = row.items[row.focus];
+                if (openMusicItem(item, row.items, row.focus)) break;
+                // The same door as a library tile, or the page arrives
+                // with no overview, no cast and nothing like it.
+                detailStack_.clear();
+                openDetailItem(item);
             }
             break;
         default: break;
     }
 
-    // Keep the focused tile inside the four that are drawn.
-    for (HomeRow& r : homeRows_) {
-        if (r.items.empty()) { r.scroll = 0; continue; }
-        if (r.focus < r.scroll) r.scroll = r.focus;
-        if (r.focus > r.scroll + homeColumns() - 1) r.scroll = r.focus - homeColumns() + 1;
-        const int maxScroll = (int)r.items.size() - homeColumns();
-        if (r.scroll > maxScroll) r.scroll = maxScroll;
-        if (r.scroll < 0) r.scroll = 0;
-    }
+    const int columns = homeColumns();
+    const int stride  = homeTileStride();
+    for (size_t r = 0; r < homeRows_.size(); ++r) {
+        HomeRow& row = homeRows_[r];
+        std::map<int, Shelf>::iterator it = shelves_.find((int)r);
+        if (it == shelves_.end() || row.items.empty()) continue;
+        Shelf& shelf = it->second;
 
-    // Keep the focused tile on screen.
-    const int visible = 5;
-    if (row.focus < row.scroll) row.scroll = row.focus;
-    if (row.focus >= row.scroll + visible) row.scroll = row.focus - visible + 1;
+        const float least = (float)((row.focus - columns + 1) * stride);
+        const float most  = (float)(row.focus * stride);
+        if (shelf.offset < least) shelf.offset = least;
+        if (shelf.offset > most)  shelf.offset = most;
+        if (shelf.offset > shelf.maxOffset) shelf.offset = shelf.maxOffset;
+        if (shelf.offset < 0.0f)            shelf.offset = 0.0f;
+        shelf.velocity = 0.0f;
+    }
 }
 
 bool App::onSearchScreen() const
@@ -2541,20 +5696,6 @@ constexpr int kActionRow = kKeyRowCount;
 
 }  // namespace
 
-// For a server discovery cannot see. Closing the keyboard commits.
-void App::commitManualServer()
-{
-    std::string address = searchTerm_;
-    searchTerm_.clear();
-    keyboardFor_ = KeyboardFor::Search;
-
-    while (!address.empty() && address.back() == ' ') address.pop_back();
-    if (address.empty()) { screen_ = Screen::ServerSelect; return; }
-    if (address.find("://") == std::string::npos) address = "http://" + address;
-
-    beginSignIn(address);
-}
-
 std::string App::requestServerSummary() const
 {
     if (!seerr_.configured()) return "not set up";
@@ -2570,16 +5711,18 @@ bool App::onScreenKeyboardWanted() const
 #if defined(__WIIU__) || defined(_XBOX)
     return true;
 #else
-    // Follows whatever was last touched, so picking up a pad mid-session
+    // Follows whatever was last used, so picking up a pad mid-session
     // brings the drawn keyboard with it.
+    if (SchemeIsTouch(inputScheme_)) return false;
     return inputScheme_ != InputScheme::Keyboard;
 #endif
 }
 
-void App::beginTextEntry(KeyboardFor purpose)
+void App::beginTextEntry(KeyboardFor purpose, const std::string& seed)
 {
     keyboardFor_    = purpose;
-    searchTerm_.clear();
+    searchTerm_     = seed;
+    textCaret_      = searchTerm_.size();
     sidebarFocused_ = false;
     keyRow_ = 1;
     keyCol_ = 0;
@@ -2603,7 +5746,7 @@ void App::commitTextEntry()
         case KeyboardFor::RequestServerAddress:
             // From Settings this only fills the form in; from anywhere else
             // it is the whole of the setup.
-            if (settings_.requestServerElsewhere) {
+            if (settings_.requestServerByHand()) {
                 seerrFormAddress_ = searchTerm_;
                 searchTerm_.clear();
             } else {
@@ -2618,8 +5761,67 @@ void App::commitTextEntry()
             seerrFormPassword_ = searchTerm_;
             searchTerm_.clear();
             break;
+        case KeyboardFor::SignInUser:
+            signInUser_ = searchTerm_;
+            searchTerm_.clear();
+            break;
+        case KeyboardFor::SignInPassword:
+            signInPassword_ = searchTerm_;
+            searchTerm_.clear();
+            break;
         case KeyboardFor::ServerAddress: commitManualServer(); break;
+        case KeyboardFor::ServerLabel:
+            // Blank falls back to what the server calls itself.
+            editProfile_.label = Trimmed(searchTerm_);
+            searchTerm_.clear();
+            keepEditedProfile();
+            break;
+        case KeyboardFor::ServerEndpoint: {
+            std::string address = Trimmed(searchTerm_);
+            searchTerm_.clear();
+            if (!address.empty()) {
+                // A scheme is never guessed, and there is nothing to pick
+                // from inside a panel, so TLS wins where there is any.
+                if (address.find("://") == std::string::npos) {
+                    address = (BJ_HAS_TLS ? "https://" : "http://") + address;
+                }
+                if (editEndpoint_ >= 0 &&
+                    editEndpoint_ < (int)editProfile_.endpoints.size()) {
+                    editProfile_.endpoints[(size_t)editEndpoint_] = address;
+                } else {
+                    editProfile_.endpoints.push_back(address);
+                }
+                keepEditedProfile();
+            }
+            editEndpoint_ = -1;
+            break;
+        }
+        case KeyboardFor::ProfileName: {
+            const std::string name = Trimmed(searchTerm_);
+            searchTerm_.clear();
+            ProfileEdit edit = { &name, nullptr, nullptr, nullptr, nullptr };
+            Profiles::Update(ApplyProfileEdit, &edit);
+            break;
+        }
+        case KeyboardFor::TmdbKey: {
+            const std::string key = Trimmed(searchTerm_);
+            searchTerm_.clear();
+            ProfileEdit edit = { nullptr, nullptr, &key, nullptr, nullptr };
+            Profiles::Update(ApplyProfileEdit, &edit);
+            configureWatch();
+            // A key changes which backend answers these.
+            pickerProviders_.clear();
+            pickerRegions_.clear();
+            break;
+        }
+        case KeyboardFor::ServerSeerr:
+            editProfile_.seerrUrl = Trimmed(searchTerm_);
+            if (!editProfile_.seerrUrl.empty()) editProfile_.seerrSetup = 1;
+            searchTerm_.clear();
+            keepEditedProfile();
+            break;
         case KeyboardFor::Search:
+            searchDueMs_ = 0;
             if (!searchTerm_.empty()) runSearch(searchTerm_);
             break;
     }
@@ -2653,16 +5855,26 @@ void App::testRequestServer(bool keep)
     const std::string address = seerrFormAddress_;
     const std::string user    = seerrFormUser_;
     const std::string pass    = seerrFormPassword_;
+    // A reverse proxy in front of Seerr is the same machine under a name
+    // nothing can guess, so the address is given and the sign in is not.
+    const bool paired = (settings_.requestSetup == Settings::RequestSetup::Paired);
+
+    if (paired && !client_.signedIn()) {
+        toast("Sign in to Jellyfin first");
+        return;
+    }
 
     toast(keep ? "Signing in" : "Testing");
-    pool_.submit([this, address, user, pass, keep] {
+    pool_.submit([this, address, user, pass, keep, paired] {
         // A copy, so a test that fails leaves the live one alone.
         SeerrClient probe;
         probe.setServer(address);
 
         std::string error;
         bool ok = false;
-        if (user.empty() && pass.empty()) {
+        if (paired) {
+            ok = probe.signInWithJellyfin(client_, error);
+        } else if (user.empty() && pass.empty()) {
             ok = probe.reachable(error);
             if (ok && !keep) error = "reached, but no account given";
         } else {
@@ -2680,11 +5892,12 @@ void App::testRequestServer(bool keep)
             return;
         }
 
-        // Only now does the live client take it on, so Save is the only
-        // thing that changes what the app is signed in to.
         seerr_.setServer(address);
         std::string signInError;
-        if (!seerr_.signInWithPassword(user, pass, signInError)) {
+        const bool signedIn = paired
+                            ? seerr_.signInWithJellyfin(client_, signInError)
+                            : seerr_.signInWithPassword(user, pass, signInError);
+        if (!signedIn) {
             pool_.post([this, signInError] { toast(signInError); });
             return;
         }
@@ -2698,11 +5911,21 @@ void App::testRequestServer(bool keep)
 void App::tryRequestServerBesideJellyfin()
 {
     // Guessing would reach the wrong machine and sign in to it.
-    if (settings_.requestServerElsewhere) return;
+    if (settings_.requestServerByHand()) return;
     if (seerrAutoTried_ || seerr_.configured() || !client_.signedIn()) return;
     seerrAutoTried_ = true;
 
-    const std::string guess = SeerrClient::GuessAddressFor(client_);
+    // The profile's own answer first: a Seerr behind a different name is
+    // what guessing gets wrong.
+    std::string guess;
+    for (const JfSavedServer& saved : savedServers_) {
+        if (!ProfileHas(saved, client_.serverUrl())) continue;
+        if (saved.seerrSetup != 0 && !saved.seerrUrl.empty()) {
+            guess = saved.seerrUrl;
+        }
+        break;
+    }
+    if (guess.empty()) guess = SeerrClient::GuessAddressFor(client_);
     if (guess.empty()) return;
 
     pool_.submit([this, guess] {
@@ -2794,17 +6017,14 @@ void App::pollRequestQuickConnect()
     });
 }
 
-void App::beginManualServer()
-{
-    beginTextEntry(KeyboardFor::ServerAddress);
-}
-
 void App::beginSearch()
 {
     curKind_  = LevelKind::Library;
     curTitle_ = "Search";
     navStack_.clear();
-    beginTextEntry(KeyboardFor::Search);
+    searchOnField_  = true;
+    searchScrollPx_ = 0.0f;
+    beginTextEntry(KeyboardFor::Search, searchAsked_);
 }
 
 void App::handleKeyboardAction(Action action)
@@ -2814,8 +6034,6 @@ void App::handleKeyboardAction(Action action)
             if (keyRow_ > 0) {
                 const bool leavingActions = (keyRow_ == kActionRow);
                 --keyRow_;
-                // The wide keys sit under roughly these columns, so coming
-                // back up lands near where the eye already is.
                 if (leavingActions) {
                     static const int kColumnUnderAction[3] = { 1, 5, 8 };
                     keyCol_ = kColumnUnderAction[keyCol_ < 3 ? keyCol_ : 2];
@@ -2840,14 +6058,11 @@ void App::handleKeyboardAction(Action action)
         case Action::Accept:
             if (keyRow_ == kActionRow) {
                 switch (keyCol_) {
-                    case 0: searchTerm_ += ' '; break;
+                    case 0: searchTerm_ += ' '; textCaret_ = searchTerm_.size(); break;
                     case 1:
-                        if (!searchTerm_.empty()) {
-                            do {
-                                searchTerm_.pop_back();
-                            } while (!searchTerm_.empty() &&
-                                     ((unsigned char)searchTerm_.back() & 0xC0) == 0x80);
-                        }
+                        searchTerm_.erase(Utf8Prev(searchTerm_,
+                                                   searchTerm_.size()));
+                        textCaret_ = searchTerm_.size();
                         break;
                     case 2:
                         if (keyboardFor_ != KeyboardFor::Search) {
@@ -2859,22 +6074,17 @@ void App::handleKeyboardAction(Action action)
                 }
             } else if (keyCol_ < kKeyColCount) {
                 searchTerm_ += kKeyRows[keyRow_][keyCol_];
+                textCaret_ = searchTerm_.size();
             }
             if (keyboardFor_ != KeyboardFor::Search) break;
-            // Results follow along as the term is typed, so there is no
-            // separate moment of submitting.
-            if (!searchTerm_.empty()) runSearch(searchTerm_);
-            else items_.clear();
+            searchTyped(searchTerm_);
             break;
         case Action::Refresh:   // Y is a quicker backspace
             if (!searchTerm_.empty()) {
-                do {
-                    searchTerm_.pop_back();
-                } while (!searchTerm_.empty() &&
-                         ((unsigned char)searchTerm_.back() & 0xC0) == 0x80);
+                searchTerm_.erase(Utf8Prev(searchTerm_, searchTerm_.size()));
+                textCaret_ = searchTerm_.size();
                 if (keyboardFor_ != KeyboardFor::Search) break;
-                if (searchTerm_.empty()) items_.clear();
-                else runSearch(searchTerm_);
+                searchTyped(searchTerm_);
             }
             break;
         case Action::Back:
@@ -2888,16 +6098,14 @@ void App::handleKeyboardAction(Action action)
 
 void App::drawKeyboard()
 {
-    // Keys shrink to whatever the content area is, so the grid fits a 640
-    // line screen as well as a wide one.
     const int gap = 8;
-    const int area = logicalW_ - kSidebarWidth - 40;
+    const int area = logicalW_ - contentLeft_ - 40;
     int keyW = (area - (kKeyColCount - 1) * gap) / kKeyColCount;
     if (keyW > 62) keyW = 62;
     const int keyH = (keyW * 54) / 62;
 
     const int gridW = kKeyColCount * keyW + (kKeyColCount - 1) * gap;
-    const int originX = kSidebarWidth + (logicalW_ - kSidebarWidth - gridW) / 2;
+    const int originX = contentLeft_ + (logicalW_ - contentLeft_ - gridW) / 2;
     const int originY = kTopBarHeight + 108;
 
     const SDL_Rect panel = { originX - 20, originY - 20, gridW + 40,
@@ -2909,6 +6117,7 @@ void App::drawKeyboard()
         for (int col = 0; col < kKeyColCount; ++col) {
             const SDL_Rect key = { originX + col * (keyW + gap),
                                    originY + row * (keyH + gap), keyW, keyH };
+            noteZone(key, HitZone::Kind::Key, row * 100 + col);
             const bool focused = (row == keyRow_ && col == keyCol_);
             render_.fillRoundedRect(key, 6, focused ? Palette::Accent : Palette::PanelHi);
             const char letter[2] = { kKeyRows[row][col], '\0' };
@@ -2927,6 +6136,7 @@ void App::drawKeyboard()
     int x = originX;
     for (int i = 0; i < 3; ++i) {
         const SDL_Rect key = { x, actionY, actions[i].width, keyH };
+        noteZone(key, HitZone::Kind::Key, kActionRow * 100 + i);
         const bool focused = (keyRow_ == kActionRow && keyCol_ == i);
         render_.fillRoundedRect(key, 6, focused ? Palette::Accent : Palette::PanelHi);
         render_.drawText(actions[i].label, key.x + actions[i].width / 2, key.y + 12,
@@ -2935,25 +6145,137 @@ void App::drawKeyboard()
     }
 }
 
+// Nothing is asked until the typing stops. What is on screen stays there
+// meanwhile.
+void App::searchTyped(const std::string& term)
+{
+    searchPending_ = term;
+    if (term.empty()) {
+        searchDueMs_ = 0;
+        searchRows_.clear();
+        searchAsked_.clear();
+        searchWaiting_ = 0;
+        searchLibraryError_.clear();
+        searchRequestError_.clear();
+        return;
+    }
+    searchDueMs_ = Platform::NowMs() + kSearchQuietMs;
+}
+
+// Anything the library already has is dropped from the groups below,
+// matched on TMDB id, or on name and year where there is none.
+void App::regroupSearch(const std::vector<JfItem>& library,
+                        const std::vector<JfItem>& elsewhere)
+{
+    searchRows_.clear();
+
+    if (!library.empty()) {
+        HomeRow row;
+        row.kind  = HomeRow::Kind::Library;
+        row.title = "In your library";
+        row.items = library;
+        searchRows_.push_back(row);
+    }
+
+    HomeRow request;
+    request.kind  = HomeRow::Kind::Requestable;
+    request.title = "Discover";
+    for (size_t i = 0; i < elsewhere.size(); ++i) {
+        const JfItem& candidate = elsewhere[i];
+        bool owned = false;
+        for (size_t k = 0; k < library.size(); ++k) {
+            const JfItem& have = library[k];
+            if (!candidate.tmdbId.empty() && candidate.tmdbId == have.tmdbId) {
+                owned = true;
+                break;
+            }
+            if (candidate.tmdbId.empty() && have.tmdbId.empty() &&
+                candidate.name == have.name &&
+                candidate.productionYear == have.productionYear) {
+                owned = true;
+                break;
+            }
+        }
+        if (!owned) request.items.push_back(candidate);
+    }
+    if (!request.items.empty()) searchRows_.push_back(request);
+
+    // The two service groups are not filled yet.
+
+    if (searchRow_ >= (int)searchRows_.size()) {
+        searchRow_ = (int)searchRows_.size() - 1;
+    }
+    if (searchRow_ < 0) searchRow_ = 0;
+    for (size_t r = 0; r < searchRows_.size(); ++r) {
+        HomeRow& row = searchRows_[r];
+        if (row.focus >= (int)row.items.size()) {
+            row.focus = (int)row.items.size() - 1;
+        }
+        if (row.focus < 0) row.focus = 0;
+    }
+}
+
 void App::runSearch(const std::string& term)
 {
     if (term.empty()) return;
-    searchRunning_ = true;
-    itemsLoading_  = true;
-    const int requestId = ++itemsRequestId_;
 
-    pool_.submit([this, term, requestId] {
+    searchAsked_   = term;
+    searchRunning_ = true;
+    const int serial = ++searchSerial_;
+    searchLibraryError_.clear();
+    searchRequestError_.clear();
+
+    // Everything reachable at once. Outside the library a request server
+    // answers if there is one, TMDB if there is a key.
+    configureWatch();
+    const bool askRequests = seerr_.configured();
+    const bool askTmdb     = !askRequests && watch_.complete();
+    // Last resort. Some servers keep this endpoint for administrators,
+    // so it is tried and not relied on.
+    const bool askServer   = !askRequests && !askTmdb;
+    searchWaiting_ = 2;
+
+    // Serialled, so a reply to an older question is dropped and the two
+    // group together whichever order they land in.
+    pool_.submit([this, term, serial] {
         std::string error;
-        std::vector<JfItem> found = showingSeerr_ ? seerr_.search(term, error)
-                                                  : client_.search(term, error);
-        LOGF("[search] \"%s\": %lu result(s)", term.c_str(), (unsigned long)found.size());
-        pool_.post([this, found, requestId] {
-            if (requestId != itemsRequestId_) return;
-            items_ = found;
-            itemIndex_ = 0;
-            gridScrollPx_ = gridScrollTargetPx_ = 0.0f;
-            itemsLoading_ = false;
-            searchRunning_ = false;
+        std::vector<JfItem> found = client_.search(term, error);
+        LOGV("[search] library \"%s\": %lu result(s)%s%s", term.c_str(),
+             (unsigned long)found.size(), error.empty() ? "" : " - ",
+             error.c_str());
+        pool_.post([this, found, error, serial] {
+            if (serial != searchSerial_) return;
+            searchLibrary_      = found;
+            searchLibraryError_ = error;
+            if (--searchWaiting_ <= 0) {
+                searchRunning_ = false;
+                regroupSearch(searchLibrary_, searchElsewhere_);
+            }
+        });
+    });
+
+    pool_.submit([this, term, serial, askRequests, askTmdb, askServer] {
+        std::string error;
+        std::vector<JfItem> found;
+        if (askRequests) {
+            found = seerr_.search(term, error);
+        } else if (askTmdb) {
+            watch_.search(term, BJ_POSTER_WIDTH, found, error);
+        } else if (askServer) {
+            found = client_.remoteSearch(term, error);
+            error.clear();
+        }
+        LOGV("[search] elsewhere \"%s\": %lu result(s)%s%s", term.c_str(),
+             (unsigned long)found.size(), error.empty() ? "" : " - ",
+             error.c_str());
+        pool_.post([this, found, error, serial] {
+            if (serial != searchSerial_) return;
+            searchElsewhere_    = found;
+            searchRequestError_ = error;
+            if (--searchWaiting_ <= 0) {
+                searchRunning_ = false;
+                regroupSearch(searchLibrary_, searchElsewhere_);
+            }
         });
     });
 }
@@ -2961,6 +6283,30 @@ void App::runSearch(const std::string& term)
 void App::handleBrowseAction(Action action)
 {
     if (browseMenuOpen_) { handleBrowseMenuAction(action); return; }
+    if (onSearchScreen()) { handleSearchAction(action); return; }
+
+    if (musicOpen_ && haveMusic_ && navStack_.empty() && !sidebarFocused_ &&
+        (action == Action::PageUp || action == Action::PageDown)) {
+        const int step = (action == Action::PageDown) ? 1 : -1;
+        musicSection_ = (musicSection_ + step + kMusicSectionCount) %
+                        kMusicSectionCount;
+        loadMusicSection(musicSection_, musicLibraryId_);
+        return;
+    }
+
+    // A list of songs plays as a whole, in order or not.
+    if (curKind_ == LevelKind::Tracks && !items_.empty() && !sidebarFocused_) {
+        if (action == Action::Menu) {
+            queueShuffle_ = false;
+            playQueue(items_, 0);
+            return;
+        }
+        if (action == Action::Options) {
+            queueShuffle_ = true;
+            playQueue(items_, 0);
+            return;
+        }
+    }
 
     // For a library, not a season listing.
     const bool discovering = (activeSource_ == MediaSource::Seerr);
@@ -2988,42 +6334,57 @@ void App::handleBrowseAction(Action action)
     if (handleSidebarNav(action, !items_.empty())) return;
 
     const GridMetrics grid = gridMetrics();
+    const int columns = (curKind_ == LevelKind::Tracks) ? 1 : grid.columns;
+    const int rows    = (curKind_ == LevelKind::Tracks)
+                      ? std::max(1, (logicalH_ - kTopBarHeight - kHintBarHeight)
+                                        / kTrackRowHeight)
+                      : grid.visibleRows;
     const int count = (int)items_.size();
     if (count == 0) { sidebarFocused_ = true; return; }
 
     switch (action) {
         case Action::Left:
             // Stepping off the left edge is how you get back to the sidebar.
-            if (itemIndex_ % grid.columns == 0) sidebarFocused_ = true;
+            if (itemIndex_ % columns == 0) sidebarFocused_ = true;
             else --itemIndex_;
             break;
         case Action::Right:
-            if (itemIndex_ + 1 < count && (itemIndex_ + 1) % grid.columns != 0)
+            if (itemIndex_ + 1 < count && (itemIndex_ + 1) % columns != 0)
                 ++itemIndex_;
-            else if ((itemIndex_ + 1) % grid.columns == 0 && itemIndex_ + 1 < count)
+            else if ((itemIndex_ + 1) % columns == 0 && itemIndex_ + 1 < count)
                 ++itemIndex_;   // wrap to the start of the next row
             break;
         case Action::Up:
-            if (itemIndex_ >= grid.columns) itemIndex_ -= grid.columns;
+            if (itemIndex_ >= columns) itemIndex_ -= columns;
             break;
         case Action::Down:
-            if (itemIndex_ + grid.columns < count) itemIndex_ += grid.columns;
-            else if (itemIndex_ / grid.columns < (count - 1) / grid.columns)
+            if (itemIndex_ + columns < count) itemIndex_ += columns;
+            else if (itemIndex_ / columns < (count - 1) / columns)
                 itemIndex_ = count - 1;   // ragged last row
             break;
         case Action::PageUp:
-            itemIndex_ = std::max(0, itemIndex_ - grid.columns * grid.visibleRows);
+            itemIndex_ = std::max(0, itemIndex_ - columns * rows);
             break;
         case Action::PageDown:
             itemIndex_ = std::min(count - 1,
-                                  itemIndex_ + grid.columns * grid.visibleRows);
+                                  itemIndex_ + columns * rows);
             break;
         case Action::Accept:
             enterItem(itemIndex_);
             break;
         case Action::Back:
-            // Back climbs out of a series before it returns to the sidebar.
-            if (!popLevel()) sidebarFocused_ = true;
+            // Back climbs out of a series before it leaves the library.
+            if (popLevel()) return;
+#if BJ_HANDHELD
+            // There is no visible sidebar focus on a phone, so moving it
+            // looks like the press did nothing. The page above a library is
+            // Home.
+            if (showingSeerr_) switchSource(MediaSource::Jellyfin);
+            else               screen_ = Screen::Home;
+            return;
+#else
+            sidebarFocused_ = true;
+#endif
             break;
         default: break;
     }
@@ -3033,9 +6394,14 @@ void App::handleBrowseAction(Action action)
 
 void App::handleDetailAction(Action action)
 {
+    if (action == Action::Up || action == Action::Down) {
+        scrollBy(action == Action::Down ? 90.0f : -90.0f);
+        return;
+    }
+
     // A Seerr item is not in the library, so it can only be asked for.
     if (detailItem_.source == MediaSource::Seerr) {
-        if (action == Action::Back) { screen_ = Screen::Browse; return; }
+        if (action == Action::Back) { leaveDetail(); return; }
         if (action != Action::Accept) return;
 
         const JfItem item = detailItem_;
@@ -3063,7 +6429,7 @@ void App::handleDetailAction(Action action)
 
     switch (action) {
         case Action::Back:
-            screen_ = Screen::Browse;
+            leaveDetail();
             break;
         case Action::Accept:
             startPlayback(detailItem_, false);
@@ -3086,8 +6452,6 @@ void App::handleDetailAction(Action action)
             break;
         }
         case Action::Menu: {
-            // Start marks watched or unwatched, and updates the tile without
-            // waiting for the server to be asked again.
             const bool nowPlayed = !detailItem_.played;
             const std::string itemId = detailItem_.id;
             detailItem_.played = nowPlayed;
@@ -3116,9 +6480,9 @@ App::GridMetrics App::gridMetrics() const
 {
     GridMetrics g{};
     const int padding   = 40;
-    const int available = logicalW_ - kSidebarWidth - padding * 2;
+    const int available = logicalW_ - contentLeft_ - padding * 2;
 
-    g.originX = kSidebarWidth + padding;
+    g.originX = contentLeft_ + padding;
     g.originY = kTopBarHeight + 18;
     g.gapX    = 24;
     // Two lines of label live in this gap: title, then year. At 44 the year
@@ -3132,13 +6496,29 @@ App::GridMetrics App::gridMetrics() const
     // were being drawn straight over it.
     if (onSearchScreen()) g.originY += 76;
 
-    // A fixed four across. Posters stay large enough to read across a room,
-    // and the library scrolls instead of the artwork shrinking to fit.
-    // Episode stills are 16:9, so they get three wider tiles instead.
+    // Stills are 16:9 and sleeves are square, so each keeps its shape.
     const bool episodes = (curKind_ == LevelKind::Episodes);
+    const bool square   = (curKind_ == LevelKind::Albums ||
+                           curKind_ == LevelKind::Artists ||
+                           curKind_ == LevelKind::Genres ||
+                           curKind_ == LevelKind::Playlists);
     g.columns    = episodes ? 3 : kGridColumns;
+    if (square) {
+        g.columns = kGridColumns + 1;
+        if (g.columns > BJ_MAX_GRID_COLUMNS) g.columns = BJ_MAX_GRID_COLUMNS;
+    }
+#if BJ_HANDHELD
+    // From the space, not a constant: four is right beside a docked
+    // sidebar and far too many upright.
+    const int wanted = square ? 180 : 200;
+    int fits = available / wanted;
+    if (fits < 2)          fits = 2;
+    if (fits > g.columns)  fits = g.columns;
+    g.columns = fits;
+#endif
     g.tileWidth  = (available - g.gapX * (g.columns - 1)) / g.columns;
     g.tileHeight = episodes ? (g.tileWidth * 9) / 16
+                 : square   ? g.tileWidth
                             : (g.tileWidth * 3) / 2;
 
     const int bodyHeight = logicalH_ - g.originY - kHintBarHeight - 8;
@@ -3149,8 +6529,27 @@ App::GridMetrics App::gridMetrics() const
 
 void App::clampGridScroll()
 {
-    const GridMetrics g = gridMetrics();
     if (items_.empty()) { gridScrollTargetPx_ = 0.0f; return; }
+
+    if (curKind_ == LevelKind::Tracks) {
+        const int listBody = logicalH_ - kTopBarHeight - 24 - kHintBarHeight - 12;
+        const int header   = navStack_.empty() ? 0 : trackHeaderHeight();
+        const int rowTop    = header + itemIndex_ * kTrackRowHeight;
+        const int rowBottom = rowTop + kTrackRowHeight;
+
+        float target = gridScrollTargetPx_;
+        if ((float)rowTop < target)                target = (float)rowTop;
+        if ((float)rowBottom > target + listBody)  target = (float)(rowBottom - listBody);
+
+        const float maxScroll = (float)std::max(
+            0, header + (int)items_.size() * kTrackRowHeight - listBody);
+        if (target > maxScroll) target = maxScroll;
+        if (target < 0.0f)      target = 0.0f;
+        gridScrollTargetPx_ = target;
+        return;
+    }
+
+    const GridMetrics g = gridMetrics();
 
     const int rowStride  = g.tileHeight + g.gapY;
     const int focusRow   = itemIndex_ / g.columns;
@@ -3180,8 +6579,7 @@ void App::updateScroll()
         gridScrollPx_ = gridScrollTargetPx_;
         return;
     }
-    // Exponential ease. Frame-rate independence is not worth the complexity
-    // here: both targets run at a locked 60Hz through vsync.
+    // Both targets run at a locked 60Hz, so this needs no frame timing.
     gridScrollPx_ += delta * 0.28f;
 }
 
@@ -3189,17 +6587,43 @@ void App::updateScroll()
 
 bool App::frame()
 {
+    ++frameCount_;
+    pumpShelves();
+
+    if (!sidebarDocked_ && !edgeSwipe_) {
+        const float want = drawerOpen_ ? (float)sidebarWidth_ : 0.0f;
+        drawerPx_ += (want - drawerPx_) * 0.35f;
+        if (std::abs(want - drawerPx_) < 1.0f) drawerPx_ = want;
+    }
+
+    const bool listening = (screen_ == Screen::Playing && player_ &&
+                            player_->audioOnly());
+    const bool watching = (screen_ == Screen::Playing && player_ && !listening);
+
+    // Only a film forces an orientation. Repeating the same answer is
+    // free: the platform ignores it.
+    Platform::SetOrientation(watching ? Platform::Orientation::Landscape
+                                      : Platform::Orientation::Free);
+    Platform::SetImmersive(watching);
+    if (watching != screenHeldAwake_) {
+        screenHeldAwake_ = watching;
+        if (watching) SDL_DisableScreenSaver();
+        else          SDL_EnableScreenSaver();
+    }
+
     SDL_Event event;
     while (SDL_PollEvent(&event)) {
         if (event.type == SDL_WINDOWEVENT &&
-            (event.window.event == SDL_WINDOWEVENT_SIZE_CHANGED ||
+            (event.window.event == SDL_WINDOWEVENT_MOVED ||
+             event.window.event == SDL_WINDOWEVENT_SIZE_CHANGED ||
              event.window.event == SDL_WINDOWEVENT_RESIZED)) {
             const int wasW = logicalW_, wasH = logicalH_;
             updateLayoutSize();
             if (logicalW_ != wasW || logicalH_ != wasH) {
                 // Text was rasterized, and posters fetched, for the old size.
                 render_.clearTextCache();
-                LOGF("[ui] drawing at %dx%d", logicalW_, logicalH_);
+                LOGF("[ui] drawing at %dx%d, %s pixels per unit", logicalW_, logicalH_,
+         bj::ToString(render_.pixelScale(), 2).c_str());
             }
             rememberWindowSize();
         }
@@ -3207,26 +6631,54 @@ bool App::frame()
         // Typed text goes into the term directly, with no keyboard drawn.
         if (typingDirect_) {
             if (event.type == SDL_TEXTINPUT) {
-                searchTerm_ += event.text.text;
-                if (keyboardFor_ == KeyboardFor::Search && !searchTerm_.empty()) {
-                    runSearch(searchTerm_);
+                if (textCaret_ > searchTerm_.size()) {
+                    textCaret_ = searchTerm_.size();
                 }
+                searchTerm_.insert(textCaret_, event.text.text);
+                textCaret_ += std::strlen(event.text.text);
+                if (keyboardFor_ == KeyboardFor::Search) searchTyped(searchTerm_);
                 continue;
             }
             if (event.type == SDL_KEYDOWN) {
                 const SDL_Keycode key = event.key.keysym.sym;
+                if (textCaret_ > searchTerm_.size()) {
+                    textCaret_ = searchTerm_.size();
+                }
                 if (key == SDLK_BACKSPACE) {
-                    if (!searchTerm_.empty()) {
-                        // One character, not one byte: the term is UTF-8.
-                        do {
-                            searchTerm_.pop_back();
-                        } while (!searchTerm_.empty() &&
-                                 ((unsigned char)searchTerm_.back() & 0xC0) == 0x80);
+                    if (textCaret_ > 0) {
+                        const size_t from = Utf8Prev(searchTerm_, textCaret_);
+                        searchTerm_.erase(from, textCaret_ - from);
+                        textCaret_ = from;
                         if (keyboardFor_ == KeyboardFor::Search) {
-                            if (searchTerm_.empty()) items_.clear();
-                            else runSearch(searchTerm_);
+                            searchTyped(searchTerm_);
                         }
                     }
+                    continue;
+                }
+                if (key == SDLK_DELETE) {
+                    if (textCaret_ < searchTerm_.size()) {
+                        const size_t to = Utf8Next(searchTerm_, textCaret_);
+                        searchTerm_.erase(textCaret_, to - textCaret_);
+                        if (keyboardFor_ == KeyboardFor::Search) {
+                            searchTyped(searchTerm_);
+                        }
+                    }
+                    continue;
+                }
+                if (key == SDLK_LEFT) {
+                    textCaret_ = Utf8Prev(searchTerm_, textCaret_);
+                    continue;
+                }
+                if (key == SDLK_RIGHT) {
+                    textCaret_ = Utf8Next(searchTerm_, textCaret_);
+                    continue;
+                }
+                if (key == SDLK_HOME || key == SDLK_UP) {
+                    textCaret_ = 0;
+                    continue;
+                }
+                if (key == SDLK_END || key == SDLK_DOWN) {
+                    textCaret_ = searchTerm_.size();
                     continue;
                 }
                 if (key == SDLK_RETURN || key == SDLK_KP_ENTER) {
@@ -3234,7 +6686,36 @@ bool App::frame()
                     continue;
                 }
                 if (key == SDLK_ESCAPE) { cancelTextEntry(); continue; }
+
+#if BJ_HAS_CLIPBOARD
+                // SDL does not turn this into text input.
+                if (key == SDLK_v &&
+                    (event.key.keysym.mod & (KMOD_GUI | KMOD_CTRL))) {
+                    char* clip = SDL_GetClipboardText();
+                    if (clip) {
+                        // A field is one line.
+                        for (char* at = clip; *at; ++at) {
+                            if (*at == '\n' || *at == '\r') { *at = '\0'; break; }
+                        }
+                        if (textCaret_ > searchTerm_.size()) {
+                            textCaret_ = searchTerm_.size();
+                        }
+                        searchTerm_.insert(textCaret_, clip);
+                        textCaret_ += std::strlen(clip);
+                        SDL_free(clip);
+                        if (keyboardFor_ == KeyboardFor::Search) {
+                            searchTyped(searchTerm_);
+                        }
+                    }
+                    continue;
+                }
+#endif
             }
+
+            // Every remaining key belongs to the field. Otherwise they
+            // reach the pad mapping, where space is accept and wasd are
+            // the directions.
+            if (event.type == SDL_KEYDOWN || event.type == SDL_KEYUP) continue;
         }
 
         // Fullscreen, on the key every other player has it on.
@@ -3251,8 +6732,9 @@ bool App::frame()
             continue;
         }
 
-        // Hints follow whatever was last touched, not whatever is plugged in:
-        // a pad left connected should not relabel a keyboard.
+        if (handlePointer(event)) continue;
+
+        // Whatever was last used, not whatever is plugged in.
         if (!kFixedInputScheme) {
             if (event.type == SDL_KEYDOWN) {
                 useInputScheme(InputScheme::Keyboard);
@@ -3262,14 +6744,20 @@ bool App::frame()
             }
         }
 
-        // Cafe OS hangs rather than backgrounds if an app keeps issuing GPU
-        // work after the display is taken away. SDL sends both WILL* and DID*
-        // per transition, so act only on an actual change of state.
+        // Cafe OS hangs if GPU work continues after the display is taken
+        // away. SDL sends WILL* and DID* per transition, so act on the
+        // change of state and not on each event.
         if (event.type == SDL_APP_WILLENTERBACKGROUND ||
             event.type == SDL_APP_DIDENTERBACKGROUND) {
             if (foreground_) {
                 LOGF("[proc] entering background");
                 foreground_ = false;
+                if (player_ && !player_->audioOnly()) {
+                    player_->setVideoWanted(false);
+                    if (!settings_.videoAudioWhenLocked) {
+                        player_->setPaused(true);
+                    }
+                }
             }
             continue;
         }
@@ -3278,8 +6766,10 @@ bool App::frame()
             if (!foreground_) {
                 LOGF("[proc] back in foreground");
                 foreground_ = true;
-                // Everything the GPU was holding is gone after a handover, so
-                // drop the caches and let them rebuild from the disk copies.
+                if (player_ && !player_->audioOnly()) {
+                    player_->setVideoWanted(true);
+                }
+                // The GPU's textures are gone after a handover.
                 art_->clear();
                 render_.clearTextCache();
             }
@@ -3304,16 +6794,16 @@ bool App::frame()
             continue;
         }
         // A real keyboard still types, where there is one, but the on-screen
-        // keyboard is what the console uses.
+        // keyboard is what the console uses. Only a search searches: anything
+        // else typed here would reach the server as a query string and land
+        // in its access log, passwords included.
         if (event.type == SDL_TEXTINPUT && keyboardOpen_) {
             searchTerm_ += event.text.text;
-            runSearch(searchTerm_);
+            textCaret_ = searchTerm_.size();
+            if (keyboardFor_ == KeyboardFor::Search) searchTyped(searchTerm_);
             continue;
         }
 
-        // Controllers arriving and leaving. A Pro Controller switched on
-        // after the app started has to work, and so does the GamePad going
-        // flat mid-film.
         if (event.type == SDL_CONTROLLERDEVICEADDED) {
             openController(event.cdevice.which);
             continue;
@@ -3323,8 +6813,7 @@ bool App::frame()
             continue;
         }
 
-        // D-pad direction, tracked rather than acted on, so holding it
-        // repeats.
+        // Tracked rather than acted on, so holding it repeats.
         if (event.type == SDL_CONTROLLERBUTTONDOWN ||
             event.type == SDL_CONTROLLERBUTTONUP) {
             const bool down = (event.type == SDL_CONTROLLERBUTTONDOWN);
@@ -3342,8 +6831,7 @@ bool App::frame()
             }
         }
 
-        // Either stick steers. A dead zone well above the noise floor keeps
-        // a worn stick from drifting through a library on its own.
+        // A dead zone well above the noise floor: a worn stick drifts.
         if (event.type == SDL_CONTROLLERAXISMOTION) {
             constexpr int kDeadZone = 16000;
             static int axisX = 0, axisY = 0;
@@ -3376,18 +6864,21 @@ bool App::frame()
 
     pumpHeldDirection();
     pool_.drainResults();
+    handleTransport();
+    publishNowPlaying();
 
-    // While backgrounded, keep pumping events so the system's messages are
-    // still answered, but touch neither the GPU nor the screen.
+    // Keep answering the system's messages, but touch neither the GPU nor
+    // the screen.
     if (!foreground_) {
         SDL_Delay(16);
         return running_;
     }
 
-    // Decoding and uploading artwork means creating SDL textures, which on
-    // this renderer synchronizes with the GPU. None of it is needed while a
-    // film is on screen.
-    if (screen_ != Screen::Playing) {
+    // Creating a texture synchronizes with the GPU on this renderer, and
+    // none of it is needed while a film is on screen.
+    const bool film = (screen_ == Screen::Playing &&
+                       !(player_ && player_->audioOnly()));
+    if (!film) {
         art_->processCompleted(2);
         updateScroll();
     }
@@ -3396,8 +6887,6 @@ bool App::frame()
         applyPendingSeek();
         updateVideoTexture();
 
-        // The plan only exists once the server has answered, and the track
-        // menu is built from it.
         if (player_ && playPlan_.sources.empty()) {
             JellyfinClient::PlaybackPlan plan = player_->plan();
             if (!plan.sources.empty()) {
@@ -3419,38 +6908,40 @@ bool App::frame()
             handlePlaybackEnded();
         }
 
-        // Tell the server where we are every so often, so resume works from
-        // any client and a crash does not lose the position.
+        // So resume works from any client, and a crash loses little.
         const uint64_t now = Platform::NowMs();
         if (player_ && now - lastProgressReportMs_ > 10000) {
             lastProgressReportMs_ = now;
             const double position =
                 player_->startOffsetSeconds() + player_->positionSeconds();
             const int64_t ticks = (int64_t)(position * 10000000.0);
-            const std::string itemId = playingItem_.id;
+            const std::string itemId  = playingItem_.id;
+            const std::string session = playPlan_.playSessionId;
+            const JellyfinClient::PlayMethod method = currentPlayMethod();
             const bool paused = player_->paused();
-            pool_.submit([this, itemId, ticks, paused] {
-                client_.reportPlaybackProgress(itemId, ticks, paused);
+            pool_.submit([this, itemId, session, method, ticks, paused] {
+                client_.reportPlaybackProgress(itemId, session, method, ticks,
+                                               paused);
             });
         }
     }
 
-    if (scriptIndex_ < scriptedActions_.size() &&
-        Platform::NowMs() >= nextScriptedMs_) {
-        handleAction(scriptedActions_[scriptIndex_++]);
-        nextScriptedMs_ = Platform::NowMs() + (uint64_t)scriptIntervalMs_;
-    }
-
-    if (screen_ == Screen::SignIn && !quickConnectCode_.empty()) {
+    if (sheet_ == ServerSheet::SignIn && !quickConnectCode_.empty()) {
         const uint64_t now = Platform::NowMs();
         if (now >= signInDeadlineMs_) {
             quickConnectCode_.clear();
-            statusLine_ = "That code expired";
-            errorLine_  = "Press A to get a new one";
+            statusLine_.clear();
+            errorLine_  = "That code expired";
         } else if (now >= nextPollMs_) {
             nextPollMs_ = now + kPollIntervalMs;
             pollQuickConnect();
         }
+    }
+
+    // Typing stopped long enough ago to be worth asking about.
+    if (searchDueMs_ != 0 && Platform::NowMs() >= searchDueMs_) {
+        searchDueMs_ = 0;
+        runSearch(searchPending_);
     }
 
     pollRequestQuickConnect();
@@ -3462,14 +6953,6 @@ bool App::frame()
 
     const uint64_t presentStart = Platform::NowMs();
     statDrawMs_ += (double)(presentStart - drawStart);
-
-    if (!autoShotPath_.empty() && Platform::NowMs() >= autoShotAtMs_) {
-        const bool ok = writeScreenshot(autoShotPath_);
-        std::fprintf(stderr, "[shot] %s -> %s\n",
-                     ok ? "wrote" : "FAILED", autoShotPath_.c_str());
-        autoShotPath_.clear();
-        running_ = false;
-    }
 
     SDL_RenderPresent(sdl_);
     statPresentMs_ = (double)(Platform::NowMs() - presentStart);
@@ -3483,62 +6966,380 @@ bool App::frame()
 
 void App::draw()
 {
+    // Where a detail page or a finished film goes back to. Taken from what
+    // is on screen rather than set at every call site.
+    if (screen_ == Screen::Home || screen_ == Screen::Browse) {
+        lastList_ = screen_;
+    }
+
+    zonesBuilding_.clear();
+    zoneClipped_ = false;
     render_.clear(Palette::Background);
 
     switch (screen_) {
         case Screen::Connecting:   drawConnecting();   break;
-        case Screen::Welcome:      drawWelcome();      break;
-        case Screen::ServerSelect: drawServerSelect(); break;
-        case Screen::SignIn:       drawSignIn();       break;
+        // A panel has no room for a keyboard, so typing takes the screen.
+        case Screen::Servers:
+            if (textEntryOpen()) {
+                drawSearch();
+                if (keyboardOpen_) drawKeyboard();
+                break;
+            }
+            drawServers();
+            break;
         case Screen::Home:         drawHome();         break;
         case Screen::Settings:     drawSettings();     break;
+        case Screen::Profile:      drawProfile();      break;
         case Screen::About:        drawAbout();        break;
         case Screen::Browse:       drawBrowse();       break;
         case Screen::Detail:       drawDetail();       break;
-        case Screen::Playing:      drawPlayer();       break;
+        case Screen::Playing:
+            if (player_ && player_->audioOnly()) drawNowPlaying();
+            else                                 drawPlayer();
+            break;
     }
 
+    if (!sidebarDocked_) drawDrawer();
     drawChrome();
     drawToast();
     if (showDebug_ && settings_.diagnostics) drawDebugOverlay();
+
+    // Later zones sit on top, so a tap tests them first.
+    zones_.assign(zonesBuilding_.rbegin(), zonesBuilding_.rend());
+}
+
+void App::drawButton(const SDL_Rect& box, const std::string& label,
+                     bool primary, bool focused, SDL_Texture* icon)
+{
+    const bool down = isPressed(box);
+
+    if (down) {
+        const SDL_Rect halo = { box.x - 4, box.y - 4, box.w + 8, box.h + 8 };
+        Color glow = Palette::Accent;
+        glow.a = 90;
+        render_.fillRoundedRect(halo, kButtonRadius + 4, glow);
+    }
+
+    Color fill = primary ? Palette::Accent : Palette::Panel;
+    if (down) fill = primary ? Palette::Text : Palette::PanelHi;
+
+    render_.fillRoundedRect(box, kButtonRadius, fill);
+    if (!primary && !down) render_.strokeRect(box, Palette::PanelHi, 2);
+    if (focused)           render_.strokeRect(box, Palette::Accent, 3);
+
+    Color ink = primary ? Palette::Text : Palette::TextDim;
+    if (down) ink = primary ? Palette::Accent : Palette::Text;
+
+    if (icon) {
+        drawIcon(icon, box, ink, true);
+        return;
+    }
+    render_.drawTextClipped(label, box.x + box.w / 2,
+                            box.y + (box.h - render_.lineHeight(FontSize::Small)) / 2,
+                            box.w - 16, FontSize::Small, ink, Align::Center);
+}
+
+// Nothing to teach under touch, and an empty strip is worse than none.
+bool App::hintBarShown() const
+{
+    if (!SchemeIsTouch(inputScheme_)) return true;
+    return !(screen_ == Screen::Playing && player_ && player_->audioOnly());
+}
+
+// Bare glyphs. The tap targets are still the full squares.
+void App::drawTransportButton(const SDL_Rect& box, const char* icon,
+                              const std::string& label, bool primary,
+                              bool on, int glyph)
+{
+    // Lit while held, which is the whole of the answer a touch gets.
+    Color ink = Palette::TextDim;
+    if (isPressed(box)) ink = Palette::Text;
+    else if (primary)   ink = Palette::Accent;
+    else if (on)        ink = Palette::Accent;
+
+    if (icon && render_.hasUiIconFont()) {
+        const SDL_Rect at = { box.x + (box.w - glyph) / 2,
+                              box.y + (box.h - glyph) / 2, glyph, glyph };
+        render_.drawUiIcon(icon, at, ink);
+        return;
+    }
+    render_.drawTextClipped(label, box.x + box.w / 2,
+                            box.y + (box.h - render_.lineHeight(FontSize::Small)) / 2,
+                            box.w - 12, FontSize::Small, ink, Align::Center);
+}
+
+void App::drawIconFitted(SDL_Texture* icon, const SDL_Rect& box, Uint8 alpha)
+{
+    if (!icon) return;
+    int w = 0, h = 0;
+    if (SDL_QueryTexture(icon, nullptr, nullptr, &w, &h) != 0) return;
+    if (w <= 0 || h <= 0) return;
+
+    double scale = (double)box.w / (double)w;
+    const double byHeight = (double)box.h / (double)h;
+    if (byHeight < scale) scale = byHeight;
+
+    const int drawW = (int)(w * scale);
+    const int drawH = (int)(h * scale);
+    const SDL_Rect at = { box.x + (box.w - drawW) / 2,
+                          box.y + (box.h - drawH) / 2, drawW, drawH };
+    SDL_SetTextureAlphaMod(icon, alpha);
+    SDL_RenderCopy(sdl_, icon, nullptr, &at);
+    SDL_SetTextureAlphaMod(icon, 255);
+}
+
+bool App::hasPointer() const
+{
+#if defined(_XBOX)
+    // A pad, and on the 360 a remote. Neither aims at anything.
+    return false;
+#else
+    return true;
+#endif
+}
+
+bool App::isPressed(const SDL_Rect& box) const
+{
+    return pressed_ && pressedRect_.x == box.x && pressedRect_.y == box.y &&
+           pressedRect_.w == box.w && pressedRect_.h == box.h;
+}
+
+// On a change rather than every frame: each crosses into Java and redraws
+// a notification.
+void App::publishNowPlaying()
+{
+    // Not gated on the player being the page showing: a track carries on
+    // while its listener browses.
+    const bool music = (player_ && player_->audioOnly());
+    const bool film = (screen_ == Screen::Playing && player_ && !music &&
+                       settings_.videoAudioWhenLocked);
+    if (!music && !film) {
+        if (!publishedTrackId_.empty()) {
+            publishedTrackId_.clear();
+            Platform::PlaybackStopped();
+        }
+        return;
+    }
+
+    const bool     playing = !player_->paused();
+    const uint64_t now     = Platform::NowMs();
+
+    // The cover is usually not on disk yet. Send the track now and again
+    // once the picture lands.
+    const std::string artId = playingItem_.albumId.empty()
+                            ? playingItem_.id : playingItem_.albumId;
+    constexpr int kCoverSize = 320;
+    std::string cover;
+    if (art_) {
+        cover = art_->cachedFile(artId, std::string(), kCoverSize, kCoverSize);
+        // Asking starts the fetch; the answer is ignored.
+        if (cover.empty()) art_->get(artId, std::string(), kCoverSize, kCoverSize);
+    }
+
+    const bool newTrack = (publishedTrackId_ != playingItem_.id);
+    if (newTrack || (!publishedCover_ && !cover.empty())) {
+        publishedTrackId_ = playingItem_.id;
+        publishedCover_   = !cover.empty();
+        if (newTrack) publishedPlaying_ = !playing;   // force the state below
+
+        const std::string by = music ? playingItem_.albumArtist
+                                     : playingItem_.seriesName;
+        const std::string on = music ? playingItem_.album : std::string();
+        Platform::NowPlaying(playingItem_.name, by, on,
+                             (double)playingItem_.runtimeSeconds(), cover);
+    }
+
+    // Between jumps the system runs its own clock from the rate.
+    if (playing != publishedPlaying_ || now - publishedAtMs_ > 5000) {
+        publishedPlaying_ = playing;
+        publishedAtMs_    = now;
+        Platform::PlaybackState(playing, player_->positionSeconds());
+    }
+}
+
+// A button pressed somewhere this app is not drawing.
+void App::handleTransport()
+{
+    const double seekTo = Platform::TakeSeekRequest();
+    if (seekTo >= 0.0 && player_ && player_->audioOnly()) {
+        player_->seekAudio(seekTo);
+    }
+
+    const Platform::Transport command = Platform::TakeTransport();
+    if (command == Platform::Transport::None) return;
+    if (!player_) return;
+
+    switch (command) {
+        case Platform::Transport::Play:
+            player_->setPaused(false);
+            break;
+        case Platform::Transport::Pause:
+            player_->setPaused(true);
+            break;
+        case Platform::Transport::Next:
+            // A film has no queue beside it, so skipping means nothing.
+            if (!player_->audioOnly()) break;
+            if (!advanceQueue(1)) { stopPlayback(); screen_ = lastList_; }
+            break;
+        case Platform::Transport::Previous:
+            if (player_->audioOnly()) advanceQueue(-1);
+            break;
+        case Platform::Transport::Stop:
+            stopPlayback();
+            screen_ = Screen::Browse;
+            break;
+        default:
+            break;
+    }
+}
+
+void App::drawSeekFlash()
+{
+    const uint64_t now = Platform::NowMs();
+    if (now >= seekFlashUntilMs_ || seekFlashSide_ == 0) return;
+
+    constexpr uint64_t kFlashMs = 600;
+    const uint64_t left = seekFlashUntilMs_ - now;
+    Color tint = Palette::Text;
+    tint.a = (Uint8)(255 * left / kFlashMs);
+
+    const int side = logicalH_ / 5;
+    const int y    = (logicalH_ - side) / 2;
+    const int x    = seekFlashSide_ < 0 ? logicalW_ / 6 - side / 2
+                                        : logicalW_ - logicalW_ / 6 - side / 2;
+
+    render_.drawChevron({ x, y, side, side }, 6, tint,
+                        seekFlashSide_ > 0, 2);
+
+    Color label = Palette::TextDim;
+    label.a = tint.a;
+    render_.drawText("10 seconds", x + side / 2, y + side + 8,
+                     FontSize::Small, label, Align::Center);
+}
+
+void App::drawMusicTabs(int y)
+{
+    const int gap = 8;
+    int width = 0;
+    for (int i = 0; i < kMusicSectionCount; ++i) {
+        width += render_.textWidth(kMusicSections[i], FontSize::Small) + 36 + gap;
+    }
+
+    int x = (contentLeft_ + 40 + width < logicalW_ - 20) ? contentLeft_ + 40 : 20;
+    const int height = kHintBarHeight - 16;
+
+    for (int i = 0; i < kMusicSectionCount; ++i) {
+        const int boxW = render_.textWidth(kMusicSections[i], FontSize::Small) + 36;
+        if (x + boxW > logicalW_ - 12) break;
+
+        const SDL_Rect box = { x, y, boxW, height };
+        noteZone(box, HitZone::Kind::MusicTab, i);
+        drawButton(box, kMusicSections[i], i == musicSection_);
+        x += boxW + gap;
+    }
 }
 
 void App::drawChrome()
 {
-    // Playback owns the whole screen; its own controls replace this chrome.
-    if (screen_ == Screen::Playing) return;
+    if (screen_ == Screen::Playing && !(player_ && player_->audioOnly())) return;
 
     // Top bar
     render_.fillRect({ 0, 0, logicalW_, kTopBarHeight }, Palette::Panel);
     render_.fillRect({ 0, kTopBarHeight - 2, logicalW_, 2 }, Palette::PanelHi);
 
-    // The console's name first, in its own color, then the project's.
     int titleX = 40;
-    const std::string platform = std::string(kPlatformName) + " ";
-    render_.drawText(platform, titleX, 20, FontSize::Title, Palette::Platform);
-    titleX += render_.textWidth(platform, FontSize::Title);
+    const bool haveLibrary = (screen_ != Screen::Connecting &&
+                              screen_ != Screen::Servers);
+    if (!sidebarDocked_ && haveLibrary) {
+        const SDL_Rect menu = { 8, 4, kTopBarHeight - 8, kTopBarHeight - 8 };
+        noteZone(menu, HitZone::Kind::Menu, 0);
+        if (iconMenu_) {
+            const Color tint = isPressed(menu) ? Palette::Text
+                             : drawerOpen_     ? Palette::Accent
+                                               : Palette::TextDim;
+            drawIcon(iconMenu_, menu, tint, true, menu.w - 34);
+            titleX = menu.x + menu.w + 6;
+        }
+    }
+
+    // Consoles only: a phone does not wear its codename as a badge.
+    const std::string platform = BJ_TITLE_PREFIX;
+    if (!platform.empty()) {
+        render_.drawText(platform, titleX, 20, FontSize::Title,
+                         Palette::Platform);
+        titleX += render_.textWidth(platform, FontSize::Title);
+    }
     render_.drawText("Butter", titleX, 20, FontSize::Title, Palette::Text);
     titleX += render_.textWidth("Butter", FontSize::Title);
     render_.drawText(" and Jelly", titleX, 20, FontSize::Title, Palette::Accent);
 
     if (client_.signedIn()) {
-        render_.drawText(client_.userName(), logicalW_ - 40, 26,
-                         FontSize::Body, Palette::TextDim, Align::Right);
+        // The profile, not the account: it holds the region and services
+        // as well as the servers.
+        const Profile& profile = Profiles::Current();
+        const std::string who = profile.name.empty() ? client_.userName()
+                                                     : profile.name;
+        const int wide = render_.textWidth(who, FontSize::Body);
+        const SDL_Rect box = { logicalW_ - 40 - wide - 16, 14,
+                               wide + 32, kTopBarHeight - 28 };
+        noteZone(box, HitZone::Kind::Account, 0);
+        if (isPressed(box)) render_.fillRoundedRect(box, 8, Palette::PanelHi);
+        render_.drawText(who, logicalW_ - 40, 26, FontSize::Body,
+                         Palette::TextDim, Align::Right);
     }
 
-    // Bottom hint bar. Every screen tells the user which buttons do what,
-    // because a TV app has no other affordance.
     const int hintY = logicalH_ - kHintBarHeight;
-    render_.fillRect({ 0, hintY, logicalW_, kHintBarHeight }, Palette::Panel);
-    render_.fillRect({ 0, hintY, logicalW_, 2 }, Palette::PanelHi);
+    if (hintBarShown()) {
+        render_.fillRect({ 0, hintY, logicalW_, kHintBarHeight }, Palette::Panel);
+        render_.fillRect({ 0, hintY, logicalW_, 2 }, Palette::PanelHi);
+    }
+
+    const bool touch = SchemeIsTouch(inputScheme_);
 
     std::string hints;
     switch (screen_) {
         case Screen::Connecting:   hints = errorLine_.empty() ? "" : "$A  Retry"; break;
-        case Screen::Welcome:      hints = "$A  Set this up"; break;
-        case Screen::ServerSelect: hints = "$A  Connect      $Y  Search again"; break;
-        case Screen::SignIn:       hints = "$B  Back"; break;
+        case Screen::Servers:
+            if (sheet_ != ServerSheet::None) {
+                if (touch) break;
+                hints = "$A  Choose      $B  Back";
+                break;
+            }
+            if (touch) { hints = "$Y  Look again"; break; }
+            hints = savedServers_.empty()
+                  ? "$A  Set up a server      $Y  Look again"
+                  : "$A  Open      $X  Edit      $Y  Look again";
+            break;
         case Screen::Browse:
+            if (onSearchScreen()) {
+                if (touch) break;
+                if (searchOnField_ || searchRows_.empty()) {
+                    hints = "$A  Keyboard      $B  Back";
+                    break;
+                }
+                const bool asking =
+                    seerr_.configured() &&
+                    searchRow_ < (int)searchRows_.size() &&
+                    searchRows_[(size_t)searchRow_].kind ==
+                        HomeRow::Kind::Requestable;
+                hints = asking ? "$A  Request      $Y  Refresh      $B  Back"
+                               : "$A  Open      $Y  Refresh      $B  Back";
+                break;
+            }
+            if (touch) {
+                if (browseMenuOpen_ || keyboardOpen_ || sidebarFocused_) break;
+                if (curKind_ == LevelKind::Tracks) break;
+                if (curKind_ == LevelKind::Library) {
+                    if (activeSource_ == MediaSource::Seerr) {
+                        if (!discoverGenres_.empty()) hints = "$X  Genre";
+                    } else if (!curParentId_.empty()) {
+                        hints = "$X  Sort and filter";
+                    }
+                }
+                if (!hints.empty()) hints += "      ";
+                hints += "$Y  Refresh";
+                break;
+            }
             if (browseMenuOpen_) {
                 hints = "$A  Select      Left/Right  Section      $B  Close";
             } else if (sidebarFocused_) {
@@ -3554,6 +7355,11 @@ void App::drawChrome()
                     itemIndex_ < (int)items_.size() &&
                     (items_[itemIndex_].type == "Series" ||
                      items_[itemIndex_].type == "Season");
+                if (curKind_ == LevelKind::Tracks) {
+                    hints = "$A  Play      $S  Play all      $X  Shuffle"
+                            "      $B  Back";
+                    break;
+                }
                 hints  = drillable ? "$A  Open" : "$A  Details";
                 hints += navStack_.empty() ? "      $B  Libraries" : "      $B  Back";
                 if (curKind_ == LevelKind::Library) {
@@ -3567,17 +7373,31 @@ void App::drawChrome()
             }
             break;
         case Screen::Home:
+            if (touch) { if (!sidebarFocused_) hints = "$Y  Refresh"; break; }
             hints = sidebarFocused_ ? "$A  Open"
                                     : "$A  Details      $B  Menu      $Y  Refresh";
             break;
         case Screen::Settings:
+            if (touch) break;
+            if (settingsFrom_ == Screen::Servers) {
+                hints = "$A  Select      $B  Servers";
+                break;
+            }
             hints = sidebarFocused_ ? "$A  Open"
                                     : "$A  Select      $B  Menu";
             break;
         case Screen::About:
-            hints = "$B  Back";
+            hints = touch ? "" : "$B  Back";
+            break;
+        case Screen::Profile:
+            if (touch) break;
+            hints = (picker_ != PickerFor::None)
+                  ? "$A  Choose      $B  Back"
+                  : "$A  Change      $B  Done";
             break;
         case Screen::Detail:
+            // The screen itself carries these as buttons under touch.
+            if (touch) break;
             if (detailItem_.source == MediaSource::Seerr) {
                 hints = detailItem_.requestStatus > 0
                     ? "$B  Back" : "$A  Request      $B  Back";
@@ -3588,12 +7408,27 @@ void App::drawChrome()
             }
             break;
         case Screen::Playing:
+            if (player_ && player_->audioOnly()) {
+                if (touch) break;
+                hints = (lyrics_.empty() && queue_.size() < 2)
+                    ? "$A  Pause      $L/$R  Track      $X  Shuffle"
+                      "      $Y  Repeat      $B  Stop"
+                    : "$A  Pause      $L/$R  Track      Up/Down  Panel"
+                      "      $X  Shuffle      $Y  Repeat      $B  Stop";
+                break;
+            }
             hints = playerMenuOpen_
                 ? "$A  Select      Left/Right  Section      $B  Close"
                 : "$A  Pause      Left/Right  10s      $L/$R  1m      $X  Tracks      $B  Stop";
             break;
     }
-    if (!hints.empty()) drawHints(hints, 40, hintY + 16);
+    const bool musicTabs = musicOpen_ && haveMusic_ && screen_ == Screen::Browse;
+    if (musicTabs) {
+        drawMusicTabs(hintY + 8);
+        if (!touch) drawHints("$L/$R  Section", 40, hintY + 16);
+    } else if (!hints.empty()) {
+        drawHints(hints, 40, hintY + 16);
+    }
 
     // On the hint bar rather than over the first row of posters.
     if (screen_ == Screen::Browse && !items_.empty() && !sidebarFocused_) {
@@ -3622,161 +7457,72 @@ void App::drawConnecting()
     }
 }
 
-// First run. Three services, and no reason to assume which one the viewer
-// has, so ask instead of walking into Jellyfin discovery.
-void App::drawWelcome()
+void App::drawCross(const SDL_Rect& box, Color c)
 {
-    const int cx = logicalW_ / 2;
-
-    render_.drawText("Add a server", cx, 190, FontSize::Huge,
-                     Palette::Text, Align::Center);
-
-    const int cardW = 340, cardH = 220;
-    const SDL_Rect card = { cx - cardW / 2, 280, cardW, cardH };
-    render_.fillRoundedRect(card, 12, Palette::PanelHi);
-    render_.strokeRect(card, Palette::Accent, 3);
-
-    const SDL_Rect iconBox = { cx - 44, card.y + 38, 88, 88 };
-    if (iconJellyfin_) {
-        Color tint = { 255, 255, 255, 255 };
-        drawIcon(iconJellyfin_, iconBox, tint, false);
-    }
-    render_.drawText("Jellyfin", cx, card.y + 148, FontSize::Title,
-                     Palette::Text, Align::Center);
-}
-
-void App::handleWelcomeAction(Action action)
-{
-    if (action == Action::Accept) beginDiscovery();
-}
-
-void App::drawServerSelect()
-{
-    const int cx = logicalW_ / 2;
-    render_.drawText(statusLine_, cx, 130, FontSize::Title, Palette::Text, Align::Center);
-
-    if (discovering_) {
-        // A simple three-dot cycle reads as "working" without a sprite sheet.
-        const int phase = (int)((Platform::NowMs() / 350) % 4);
-        render_.drawText(std::string(phase, '.'), cx, 190,
-                         FontSize::Huge, Palette::Accent, Align::Center);
+    // The font's own: two loops of little squares is a staircase.
+    if (render_.hasUiIconFont()) {
+        const int side = (box.w < box.h ? box.w : box.h) / 2;
+        render_.drawUiIcon(Icon::Close,
+                           { box.x + (box.w - side) / 2,
+                             box.y + (box.h - side) / 2, side, side }, c);
         return;
     }
 
-    if (servers_.empty()) {
-        render_.drawTextWrapped(
-            "Make sure the console and the server are on the same network. "
-            "If the server is elsewhere, auto-discovery will not find it.",
-            cx - 380, 200, 760, FontSize::Body, Palette::TextDim, 3);
-        render_.drawText("Press A to search again", cx, 300,
-                         FontSize::Body, Palette::Accent, Align::Center);
-        return;
+    const int side = (box.w < box.h ? box.w : box.h) / 2;
+    const int cx   = box.x + box.w / 2;
+    const int cy   = box.y + box.h / 2;
+    const int arm  = side / 2;
+    const int thick = 3;
+
+    for (int i = -arm; i <= arm; ++i) {
+        render_.fillRect({ cx + i - thick / 2, cy + i - thick / 2,
+                           thick, thick }, c);
+        render_.fillRect({ cx + i - thick / 2, cy - i - thick / 2,
+                           thick, thick }, c);
     }
-
-    const int rowH  = 92;
-    const int listW = 720;
-    const int listX = cx - listW / 2;
-    int y = 210;
-
-    for (size_t i = 0; i < servers_.size(); ++i) {
-        const bool focused = ((int)i == serverIndex_);
-        const SDL_Rect row = { listX, y, listW, rowH - 12 };
-
-        render_.fillRoundedRect(row, 10, focused ? Palette::PanelHi : Palette::Panel);
-        if (focused) render_.strokeRect(row, Palette::Accent, 3);
-
-        render_.drawTextClipped(servers_[i].name, listX + 26, y + 12, listW - 52,
-                                FontSize::Title, Palette::Text);
-        render_.drawTextClipped(servers_[i].address, listX + 26, y + 48, listW - 52,
-                                FontSize::Small, Palette::TextDim);
-        y += rowH;
-    }
-    // One row past the servers: type an address in by hand.
-    if (!discovering_) {
-        const int rowY = 250 + (int)servers_.size() * 96;
-        const bool selected = (serverIndex_ >= (int)servers_.size());
-        const SDL_Rect box = { logicalW_ / 2 - 360, rowY, 720, 74 };
-        render_.fillRoundedRect(box, 10, selected ? Palette::PanelHi : Palette::Panel);
-        if (selected) render_.strokeRect(box, Palette::Accent, 3);
-        render_.drawText("Enter an address", box.x + 28, box.y + 22,
-                         FontSize::Body,
-                         selected ? Palette::Text : Palette::TextDim);
-    }
-
 }
 
-void App::drawSignIn()
+void App::drawDrawer()
 {
-    const int cx = logicalW_ / 2;
+    sidebarX_ = (int)drawerPx_ - sidebarWidth_;
+    if (drawerPx_ < 1.0f) return;
 
-    if (quickConnectCode_.empty()) {
-        render_.drawText(statusLine_, cx, logicalH_ / 2 - 30,
-                         FontSize::Title, Palette::Text, Align::Center);
-        if (!errorLine_.empty()) {
-            render_.drawText(errorLine_, cx, logicalH_ / 2 + 24,
-                             FontSize::Body, Palette::Danger, Align::Center);
-        }
-        return;
-    }
+    const float shown = drawerPx_ / (float)sidebarWidth_;
+    Color scrim = Palette::Shadow;
+    scrim.a = (Uint8)(scrim.a * (shown > 1.0f ? 1.0f : shown));
+    const SDL_Rect over = { 0, kTopBarHeight, logicalW_,
+                            logicalH_ - kTopBarHeight };
+    render_.fillRect(over, scrim);
+    noteZone(over, HitZone::Kind::Scrim, 0);
 
-    render_.drawText("Quick Connect", cx, 120, FontSize::Title,
-                     Palette::Text, Align::Center);
-
-    render_.drawTextWrapped(
-        "On any device, open Jellyfin, go to your user menu, choose "
-        "Quick Connect, and enter this code:",
-        cx - 400, 172, 800, FontSize::Body, Palette::TextDim, 2);
-
-    // The code is the whole point of the screen, so it gets the space.
-    const SDL_Rect codeBox = { cx - 260, 250, 520, 150 };
-    render_.fillRoundedRect(codeBox, 16, Palette::Panel);
-    render_.strokeRect(codeBox, Palette::Accent, 3);
-
-    // Letter-spaced, because six characters read off a TV need the room.
-    std::string spaced;
-    for (size_t i = 0; i < quickConnectCode_.size(); ++i) {
-        if (i) spaced += ' ';
-        spaced += quickConnectCode_[i];
-    }
-    render_.drawText(spaced, cx, 272, FontSize::Display, Palette::Text, Align::Center);
-
-    const int phase = (int)((Platform::NowMs() / 400) % 4);
-    render_.drawText(statusLine_ + std::string(phase, '.'), cx, 430,
-                     FontSize::Body, Palette::TextDim, Align::Center);
-
-    if (!signInServerName_.empty()) {
-        render_.drawText(signInServerName_ + "  -  " + client_.serverUrl(),
-                         cx, 470, FontSize::Small, Palette::TextDim, Align::Center);
-    }
-
-    const uint64_t now = Platform::NowMs();
-    if (signInDeadlineMs_ > now) {
-        const int secondsLeft = (int)((signInDeadlineMs_ - now) / 1000);
-        char buf[64];
-        std::snprintf(buf, sizeof(buf), "Expires in %d:%02d",
-                      secondsLeft / 60, secondsLeft % 60);
-        render_.drawText(buf, cx, 506, FontSize::Small, Palette::TextDim, Align::Center);
-    }
+    drawSidebar();
 }
 
 void App::drawSidebar()
 {
-    render_.fillRect({ 0, kTopBarHeight, kSidebarWidth,
+    render_.fillRect({ sidebarX_, kTopBarHeight, sidebarWidth_,
                        logicalH_ - kTopBarHeight - kHintBarHeight }, Palette::Panel);
+    if (!sidebarDocked_) {
+        render_.fillRect({ sidebarX_ + sidebarWidth_ - 2, kTopBarHeight, 2,
+                           logicalH_ - kTopBarHeight - kHintBarHeight },
+                         Palette::PanelHi);
+    }
 
     drawBottomBar();
 
-    const int listTop    = kTopBarHeight + 24;
-    const int listBottom = logicalH_ - kHintBarHeight - kBottomBarHeight;
+    const int listTop = kTopBarHeight + 24;
+    int listBottom    = logicalH_ - kHintBarHeight - kBottomBarHeight;
 
-    // Keep the selected entry on screen. Entries are a fixed pitch, so this
-    // is a first-visible index rather than a pixel offset. The LIBRARIES
-    // heading costs a row's worth of space and has to be counted, or the
-    // last entry is clipped while the scroll believes everything fits.
+    if (player_ && player_->audioOnly() && screen_ != Screen::Playing) {
+        listBottom -= kMiniPlayerHeight;
+        drawMiniPlayer(listBottom);
+    }
+
+    // A first-visible index, not a pixel offset: the entries are a fixed
+    // pitch.
     const int rowPitch    = 62;
     const int headingCost = 38;
-    // Every heading costs a row's worth of space. Counting them is what
-    // stops the last entry being clipped while the scroll believes it fits.
+    // A heading costs a row, and uncounted it clips the last entry.
     int headings = 0;
     for (size_t i = 0; i < sidebar_.size(); ++i) {
         const SidebarEntry::Kind kind = sidebar_[i].kind;
@@ -3787,10 +7533,15 @@ void App::drawSidebar()
     }
     const int usable  = listBottom - listTop - headings * headingCost;
     const int visible = usable / rowPitch;
+    sidebarVisibleRows_ = visible;
     if (visible > 0) {
-        if (libraryIndex_ < sidebarScroll_) sidebarScroll_ = libraryIndex_;
-        if (libraryIndex_ > sidebarScroll_ + visible - 1) {
-            sidebarScroll_ = libraryIndex_ - visible + 1;
+        // Only when the focus is what moved: after a drag the list stays
+        // where the finger left it.
+        if (!focusAdrift_) {
+            if (libraryIndex_ < sidebarScroll_) sidebarScroll_ = libraryIndex_;
+            if (libraryIndex_ > sidebarScroll_ + visible - 1) {
+                sidebarScroll_ = libraryIndex_ - visible + 1;
+            }
         }
         const int maxScroll = (int)sidebar_.size() - visible;
         if (sidebarScroll_ > maxScroll) sidebarScroll_ = maxScroll;
@@ -3811,7 +7562,8 @@ void App::drawSidebar()
             else if (kind == SidebarEntry::Kind::Requests) heading = "REQUESTS";
         }
         if (heading) {
-            render_.drawText(heading, 32, y + 6, FontSize::Small, Palette::TextDim);
+            render_.drawText(heading, sidebarX_ + 32, y + 6, FontSize::Small,
+                             Palette::TextDim);
             y += 38;
         }
 
@@ -3820,7 +7572,8 @@ void App::drawSidebar()
         // Stop before the fixed bar rather than drawing behind it.
         if (y + 54 > listBottom) break;
 
-        const SDL_Rect row = { 20, y, kSidebarWidth - 40, 54 };
+        const SDL_Rect row = { sidebarX_ + 20, y, sidebarWidth_ - 40, 54 };
+        noteZone(row, HitZone::Kind::Sidebar, (int)i);
 
         if (selected) {
             render_.fillRoundedRect(row, 8,
@@ -3828,36 +7581,43 @@ void App::drawSidebar()
                                                        : Palette::PanelHi);
         }
         const Color label = selected ? Palette::Text : Palette::TextDim;
-        render_.drawTextClipped(sidebar_[i].title, 38, y + 13,
-                                kSidebarWidth - 76, FontSize::Body, label);
+        render_.drawTextClipped(sidebar_[i].title, sidebarX_ + 38, y + 13,
+                                sidebarWidth_ - 76, FontSize::Body, label);
         y += 62;
     }
 }
 
-// The bar's icons, loaded once. Missing files are not fatal: the bar falls
-// back to text, which is what it drew before there were any.
-void App::loadBarIcons()
+// Missing files are not fatal: the caller falls back to text.
+void App::loadIcons()
 {
     const std::string dir = Platform::AssetDir() + "/icons/";
-    struct { const char* file; SDL_Texture** into; } wanted[] = {
-        { "jellyfin.png", &iconJellyfin_ },
-        { "seerr.png",    &iconSeerr_    },
-        { "gear.png",     &iconGear_     },
+    // The size each is drawn at, so it is averaged down once here rather
+    // than sampled down every frame.
+    const float scale = render_.pixelScale() > 1.0f ? render_.pixelScale() : 1.0f;
+    struct { const char* file; SDL_Texture** into; int w; int h; } wanted[] = {
+        { "jellyfin.png", &iconJellyfin_, 64,  64 },
+        { "seerr.png",    &iconSeerr_,    64,  64 },
+        { "tmdb.png",     &iconTmdb_,     220, 32 },
+        // No icon font equivalent. The tomato is deliberately not the
+        // Rotten Tomatoes mark, which is a trademark.
+        { "menu.png",     &iconMenu_,     64,  64 },
+        { "tomato.png",   &iconTomato_,   40,  40 },
     };
     for (auto& w : wanted) {
-        *w.into = Image::LoadTexture(sdl_, dir + w.file);
-        if (!*w.into) LOGF("[ui] no icon %s", w.file);
+        *w.into = Image::LoadTexture(sdl_, dir + w.file,
+                                     (int)(w.w * scale + 0.5f),
+                                     (int)(w.h * scale + 0.5f));
+        if (!*w.into) LOGV("[ui] no icon %s", w.file);
     }
 }
 
-// Centered, square, and tinted. The gear ships white so this can color it;
-// the service marks are their own artwork and only get faded.
+// The gear ships white so this can color it; service marks only fade.
 void App::drawIcon(SDL_Texture* icon, const SDL_Rect& box, Color tint,
-                   bool recolor)
+                   bool recolor, int inset)
 {
     if (!icon) return;
 
-    const int side = (box.w < box.h ? box.w : box.h) - 16;
+    const int side = (box.w < box.h ? box.w : box.h) - inset;
     if (side <= 0) return;
     const SDL_Rect dst = { box.x + (box.w - side) / 2,
                            box.y + (box.h - side) / 2, side, side };
@@ -3876,25 +7636,84 @@ std::string App::activeServerName() const
 {
     switch (activeSource_) {
         case MediaSource::Seerr: {
-            std::string url = seerr_.baseUrl();
-            if (url.rfind("http://", 0) == 0) url = url.substr(7);
-            return url.empty() ? "Not configured" : url;
+            const std::string url = seerr_.baseUrl();
+            return url.empty() ? "Not configured" : HostOf(url);
         }
         case MediaSource::Jellyfin:
         default: {
-            std::string url = client_.serverUrl();
-            if (url.rfind("http://", 0) == 0) url = url.substr(7);
-            return url.empty() ? "Not connected" : url;
+            const std::string url = client_.serverUrl();
+            if (url.empty()) return "Not connected";
+            for (const JfSavedServer& saved : savedServers_) {
+                if (ProfileHas(saved, url)) return saved.title();
+            }
+            return HostOf(url);
         }
     }
 }
 
-// Which server the active service is pointed at, with the service's own mark
-// beside it. Opening it picks a different one.
+void App::drawMiniPlayer(int top)
+{
+    const SDL_Rect strip = { sidebarX_, top, sidebarWidth_, kMiniPlayerHeight };
+    render_.fillRect(strip, Palette::Panel);
+    render_.fillRect({ strip.x, top, sidebarWidth_, 2 }, Palette::PanelHi);
+    noteZone(strip, HitZone::Kind::MiniPlayer, 0);
+
+    const int side = kMiniPlayerHeight - 26;
+    const SDL_Rect cover = { strip.x + 14, top + 13, side, side };
+    render_.fillRoundedRect(cover, 6, Palette::PanelHi);
+    const bool ownArt = playingItem_.albumId.empty();
+    const std::string artId = ownArt ? playingItem_.id : playingItem_.albumId;
+    if (art_) {
+        if (SDL_Texture* tex = art_->get(artId,
+                                         ownArt ? playingItem_.primaryTag
+                                                : std::string(),
+                                         side, side)) {
+            render_.drawTextureCover(tex, cover);
+        }
+    }
+
+    // Registered after the strip, so a tap on it is tested first.
+    const int toggleSide = 56;
+    const SDL_Rect toggle = { strip.x + sidebarWidth_ - 14 - toggleSide,
+                              top + (kMiniPlayerHeight - toggleSide) / 2,
+                              toggleSide, toggleSide };
+    noteZone(toggle, HitZone::Kind::MiniToggle, 0);
+
+    const bool paused = player_->paused();
+    const char* glyph = paused ? Icon::Play : Icon::Pause;
+    drawTransportButton(toggle, glyph, paused ? "Play" : "Pause", true, false,
+                        toggleSide - 22);
+
+    const int textX = cover.x + cover.w + 12;
+    const int textW = toggle.x - textX - 10;
+    if (textW > 40) {
+        render_.drawTextClipped(playingItem_.name, textX, top + 18, textW,
+                                FontSize::Body, Palette::Text);
+        const std::string by = playingItem_.albumArtist.empty()
+                             ? playingItem_.album : playingItem_.albumArtist;
+        render_.drawTextClipped(by, textX, top + 48, textW,
+                                FontSize::Small, Palette::TextDim);
+    }
+
+    const double duration = (double)playingItem_.runtimeSeconds();
+    if (duration > 0.0) {
+        double at = player_->positionSeconds() / duration;
+        if (at < 0.0) at = 0.0;
+        if (at > 1.0) at = 1.0;
+        const int w = (int)(sidebarWidth_ * at + 0.5);
+        if (w > 0) {
+            render_.fillRect({ strip.x, top + kMiniPlayerHeight - 3, w, 3 },
+                             Palette::Accent);
+        }
+    }
+}
+
 void App::drawServerRow(int y)
 {
     const bool selected = bottomBarFocused_ && bottomRow_ == 0;
-    const SDL_Rect box  = { 12, y + 5, kSidebarWidth - 24, kServerRowHeight - 8 };
+    const SDL_Rect box  = { sidebarX_ + 12, y + 5, sidebarWidth_ - 24,
+                            kServerRowHeight - 8 };
+    noteZone(box, HitZone::Kind::Service, -1);
 
     if (selected) render_.fillRoundedRect(box, 6, Palette::PanelHi);
 
@@ -3921,14 +7740,15 @@ void App::drawServerRow(int y)
 void App::drawBottomBar()
 {
     const int barY = logicalH_ - kHintBarHeight - kBottomBarHeight;
-    render_.fillRect({ 0, barY, kSidebarWidth, kBottomBarHeight }, Palette::Panel);
-    render_.fillRect({ 0, barY, kSidebarWidth, 2 }, Palette::PanelHi);
+    render_.fillRect({ sidebarX_, barY, sidebarWidth_, kBottomBarHeight },
+                     Palette::Panel);
+    render_.fillRect({ sidebarX_, barY, sidebarWidth_, 2 }, Palette::PanelHi);
 
     drawServerRow(barY);
 
     const int y = barY + kServerRowHeight;
     const int gap      = 10;
-    const int tabsWide = kSidebarWidth - 40 - kGearWidth - gap;
+    const int tabsWide = sidebarWidth_ - 40 - kGearWidth - gap;
     const int width    = (tabsWide - gap * (kServiceTabCount - 1)) / kServiceTabCount;
     const int boxY     = y + 8;
     const int boxH     = kTabRowHeight - 16;
@@ -3941,11 +7761,11 @@ void App::drawBottomBar()
         const bool usable = (tab.source == MediaSource::Jellyfin)
                           ? client_.signedIn() : seerr_.configured();
 
-        const SDL_Rect box = { 20 + i * (width + gap), boxY, width, boxH };
+        const SDL_Rect box = { sidebarX_ + 20 + i * (width + gap), boxY,
+                               width, boxH };
+        noteZone(box, HitZone::Kind::Service, i);
         render_.fillRoundedRect(box, 8, active ? Palette::PanelHi : Palette::Panel);
 
-        // Full strength for the service in use, half for the other, a quarter
-        // for one that has no server to talk to.
         Uint8 alpha = 255;
         if (!active) alpha = 130;
         if (!usable) alpha = 70;
@@ -3966,8 +7786,9 @@ void App::drawBottomBar()
         if (selected) render_.strokeRect(box, Palette::Accent, 3);
     }
 
-    const SDL_Rect gear = { kSidebarWidth - 20 - kGearWidth, boxY,
+    const SDL_Rect gear = { sidebarX_ + sidebarWidth_ - 20 - kGearWidth, boxY,
                             kGearWidth, boxH };
+    noteZone(gear, HitZone::Kind::Service, kServiceTabCount);
     const bool gearSelected = bottomBarFocused_ && bottomRow_ == 1 &&
                               bottomTab_ == kServiceTabCount;
     // Lit while the settings screen is up, not only while the stick is on it.
@@ -3975,43 +7796,120 @@ void App::drawBottomBar()
     render_.fillRoundedRect(gear, 8,
                             (gearSelected || gearActive) ? Palette::PanelHi
                                                          : Palette::Panel);
-    if (iconGear_) {
+    {
         Color tint = (gearSelected || gearActive) ? Palette::Text : Palette::TextDim;
         tint.a = (gearSelected || gearActive) ? 255 : 150;
-        drawIcon(iconGear_, gear, tint, true);
+        const SDL_Rect at = { gear.x + 14, gear.y + 8,
+                              gear.w - 28, gear.h - 16 };
+        render_.drawUiIcon(Icon::Gear, at, tint);
     }
     if (gearSelected) render_.strokeRect(gear, Palette::Accent, 3);
 }
 
-// Draws a poster with its label, and a progress bar when the item has been
-// started. Shared by the grid and the home rows.
-// Swapping the glyph font is a file open, so only do it on a real change.
+// Swapping the glyph font is a file open, so only on a real change.
 void App::useInputScheme(InputScheme scheme)
 {
     if (scheme == inputScheme_) return;
     inputScheme_ = scheme;
+    if (SchemeIsTouch(scheme)) {
+        // No glyph font, so the hint bar falls back to words: "Tap", "Back".
+        render_.setIconFont("");
+        return;
+    }
     render_.setIconFont(fontDir_ + "/" + HintFontFile(scheme));
 }
 
-// Walks a hint string, drawing labels in the text face and $ placeholders in
-// the glyph face. Falls back to words if the glyph font did not load.
+namespace {
+
+// The button a hint placeholder stands for.
+Action ActionForHintToken(char token)
+{
+    switch (token) {
+        case 'A': return Action::Accept;
+        case 'B': return Action::Back;
+        case 'X': return Action::Options;
+        case 'Y': return Action::Refresh;
+        case 'S': return Action::Menu;
+        case 'L': return Action::PageUp;
+        case 'R': return Action::PageDown;
+        default:  return Action::None;
+    }
+}
+
+}  // namespace
+
+// Anything that will not fit is dropped from the right, where the least
+// important actions sit.
+void App::drawHintButtons(const std::string& text, int x, int y)
+{
+    struct Segment { Action action; std::string label; };
+    std::vector<Segment> segments;
+
+    for (size_t i = 0; i < text.size(); ++i) {
+        if (text[i] != '$' || i + 1 >= text.size()) {
+            if (!segments.empty()) segments.back().label += text[i];
+            continue;
+        }
+        const Action action = ActionForHintToken(text[i + 1]);
+        if (action == Action::None) {
+            if (!segments.empty()) segments.back().label += text[i];
+            continue;
+        }
+        ++i;
+        segments.push_back({ action, std::string() });
+    }
+
+    const int height = kHintBarHeight - 20;
+    const int gap    = 10;
+    int cursor = x;
+
+    for (Segment& segment : segments) {
+        // Labels carry the padding that separates them from their glyph.
+        const size_t first = segment.label.find_first_not_of(' ');
+        const size_t last  = segment.label.find_last_not_of(' ');
+        if (first == std::string::npos) continue;
+        segment.label = segment.label.substr(first, last - first + 1);
+
+        const int boxW = render_.textWidth(segment.label, FontSize::Small) + 36;
+        if (cursor + boxW > logicalW_ - 20) break;
+
+        const SDL_Rect box = { cursor, y - 8, boxW, height };
+        noteZone(box, segment.action);
+        drawButton(box, segment.label, segment.action == Action::Accept);
+        cursor += boxW + gap;
+    }
+}
+
+// Labels in the text face, $ placeholders in the glyph face, words where
+// there is no glyph font. Each placeholder opens a tap zone running to the
+// next, so the bar doubles as a toolbar under touch.
 void App::drawHints(const std::string& text, int x, int y)
 {
     const Color c = Palette::TextDim;
 
-    if (!render_.hasIconFont()) {
-        render_.drawText(ExpandHints(text, inputScheme_), x, y,
-                         FontSize::Small, c);
+    if (SchemeIsTouch(inputScheme_)) {
+        drawHintButtons(text, x, y);
         return;
     }
 
-    // Centered against the text line rather than sharing its baseline: the
-    // glyph box is square and taller than the words beside it.
-    const int glyphY = y + (render_.lineHeight(FontSize::Small)
-                            - render_.iconHeight()) / 2;
+    const bool glyphs = render_.hasIconFont();
+    const int lineHeight = render_.lineHeight(FontSize::Small);
+    // Against the text line, not its baseline: the glyph box is square.
+    const int glyphY = y + (lineHeight - render_.iconHeight()) / 2;
+
+    int cursor = x;
+    int zoneStart = x;
+    Action zoneAction = Action::None;
+
+    auto closeZone = [&] {
+        if (zoneAction == Action::None) return;
+        // Taller than the text: a fingertip is wider than a word is high.
+        noteZone({ zoneStart, y - 10, cursor - zoneStart, lineHeight + 20 },
+                 zoneAction);
+        zoneAction = Action::None;
+    };
 
     std::string run;
-    int cursor = x;
     auto flush = [&] {
         if (run.empty()) return;
         render_.drawText(run, cursor, y, FontSize::Small, c);
@@ -4022,44 +7920,68 @@ void App::drawHints(const std::string& text, int x, int y)
     for (size_t i = 0; i < text.size(); ++i) {
         if (text[i] != '$' || i + 1 >= text.size()) { run += text[i]; continue; }
 
-        const std::string glyph = HintGlyph(inputScheme_, text[i + 1]);
-        if (glyph.empty()) { run += text[i]; continue; }
+        const char token = text[i + 1];
+        const Action action = ActionForHintToken(token);
+        if (action == Action::None) { run += text[i]; continue; }
         ++i;
 
         flush();
-        render_.drawIcon(glyph, cursor, glyphY, c);
-        cursor += render_.iconWidth(glyph);
+        closeZone();
+        zoneStart  = cursor;
+        zoneAction = action;
+
+        if (glyphs) {
+            const std::string glyph = HintGlyph(inputScheme_, token);
+            render_.drawIcon(glyph, cursor, glyphY, c);
+            cursor += render_.iconWidth(glyph);
+        } else if (!HintWord(inputScheme_, token).empty()) {
+            const std::string word = HintWord(inputScheme_, token);
+            render_.drawText(word, cursor, y, FontSize::Small, c);
+            cursor += render_.textWidth(word, FontSize::Small);
+        }
     }
     flush();
+    closeZone();
 }
 
 void App::drawTile(const JfItem& item, const SDL_Rect& tile, bool focused)
 {
     render_.fillRoundedRect(tile, 6, Palette::Panel);
 
-    // Ask for exactly the box it will be drawn into, so the server does the
-    // cropping and scaling and this ends up a 1:1 blit.
+    // Exactly the box it is drawn into, so the server crops and scales
+    // and this is a 1:1 blit.
     SDL_Texture* poster = art_->get(item.id, item.primaryTag, tile.w, tile.h,
                                     item.artUrl);
     if (poster) {
         render_.drawTextureCover(poster, tile);
     } else {
-        render_.drawTextClipped(item.name, tile.x + 10, tile.y + tile.h / 2 - 12,
-                                tile.w - 20, FontSize::Small, Palette::TextDim);
+        render_.fillRoundedRect(tile, 6, TintFor(item.id.empty() ? item.name
+                                                                 : item.id));
+        const std::string mark = InitialsOf(item.name);
+        if (!mark.empty()) {
+            const int face = tile.h > 150 ? (int)FontSize::Huge
+                                          : (int)FontSize::Title;
+            const FontSize size = (FontSize)face;
+            render_.drawText(mark, tile.x + tile.w / 2,
+                             tile.y + (tile.h - render_.lineHeight(size)) / 2,
+                             size, Palette::Text, Align::Center);
+        }
     }
 
     // What a request is doing, which is not a thing watch state can say.
     if (item.requestStatus > 0) {
         const char* label = RequestStatusLabel(item.requestStatus);
         if (label[0]) {
+            // From the line height, or the text outgrows the pill.
             const int pad = 8;
+            const int line = render_.lineHeight(FontSize::Small);
             const int w = render_.textWidth(label, FontSize::Small) + pad * 2;
-            const int h = 24;
+            const int h = line + 8;
             const SDL_Rect badge = { tile.x + 8, tile.y + tile.h - h - 8, w, h };
             render_.fillRoundedRect(badge, 6,
                 item.requestStatus == kRequestAvailable ? Palette::AccentWarm
                                                         : Palette::Accent);
-            render_.drawText(label, badge.x + pad, badge.y + 4,
+            render_.drawText(label, badge.x + pad, badge.y + (h - line) / 2,
                              FontSize::Small, Palette::Text);
         }
     }
@@ -4075,8 +7997,6 @@ void App::drawTile(const JfItem& item, const SDL_Rect& tile, bool focused)
         return;
     }
 
-    // How far in, drawn over the bottom of the artwork where it reads at a
-    // glance without needing a number.
     if (item.partiallyWatched()) {
         const int barHeight = 5;
         SDL_Rect track = { tile.x, tile.y + tile.h - barHeight, tile.w, barHeight };
@@ -4099,10 +8019,9 @@ void App::drawTile(const JfItem& item, const SDL_Rect& tile, bool focused)
 
 int App::homeColumns() const
 {
-    const int available = logicalW_ - kSidebarWidth - 80;
-    // Around 200 logical pixels a tile: wide enough for a poster to read
-    // across a room, narrow enough that a large window shows more of the
-    // library rather than the same four things larger.
+    const int available = logicalW_ - contentLeft_ - 80;
+    // Around 200 units a tile, so a bigger window shows more rather than
+    // the same four larger.
     int columns = available / 220;
     if (columns < 3) columns = 3;
     if (columns > BJ_MAX_GRID_COLUMNS) columns = BJ_MAX_GRID_COLUMNS;
@@ -4113,11 +8032,80 @@ int App::homeRowHeight(size_t row) const
 {
     if (row >= homeRows_.size()) return 0;
     const int columns   = homeColumns();
-    const int available = logicalW_ - kSidebarWidth - 80;
+    const int available = logicalW_ - contentLeft_ - 80;
     const int tileWidth = (available - 20 * (columns - 1)) / columns;
-    const int tileHeight = RowHasEpisodes(homeRows_[row]) ? (tileWidth * 9) / 16
-                                                          : (tileWidth * 3) / 2;
-    return tileHeight + kHomeRowChrome;
+    return RowTileHeight(homeRows_[row], tileWidth) + kHomeRowChrome;
+}
+
+Shelf& App::shelfFor(int key, const SDL_Rect& rect, float maxOffset)
+{
+    Shelf& shelf = shelves_[key];
+    shelf.rect      = rect;
+    shelf.maxOffset = maxOffset < 0.0f ? 0.0f : maxOffset;
+    shelf.seen      = frameCount_;
+    if (shelf.offset > shelf.maxOffset) shelf.offset = shelf.maxOffset;
+    if (shelf.offset < 0.0f)            shelf.offset = 0.0f;
+    return shelf;
+}
+
+int App::shelfAt(int x, int y) const
+{
+    for (std::map<int, Shelf>::const_iterator it = shelves_.begin();
+         it != shelves_.end(); ++it) {
+        // Last frame, not at some point in the past: leaving a screen must
+        // not leave its rows catching drags.
+        if (it->second.seen + 1 < frameCount_) continue;
+        if (it->second.maxOffset <= 0.0f) continue;   // nothing to scroll
+        const SDL_Rect& r = it->second.rect;
+        if (x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h) {
+            return it->first;
+        }
+    }
+    return -1;
+}
+
+// Both targets run at a locked 60Hz, so this needs no frame timing.
+void App::pumpShelves()
+{
+    for (std::map<int, Shelf>::iterator it = shelves_.begin();
+         it != shelves_.end(); ++it) {
+        Shelf& shelf = it->second;
+        // Under the finger, so the finger decides where it is.
+        if (pointerDown_ && pointerShelf_ == it->first) continue;
+        if (shelf.velocity == 0.0f) continue;
+
+        shelf.offset   += shelf.velocity;
+        shelf.velocity *= 0.90f;
+        if (std::abs(shelf.velocity) < 0.4f) shelf.velocity = 0.0f;
+
+        if (shelf.offset < 0.0f) {
+            shelf.offset = 0.0f;
+            shelf.velocity = 0.0f;
+        } else if (shelf.offset > shelf.maxOffset) {
+            shelf.offset = shelf.maxOffset;
+            shelf.velocity = 0.0f;
+        }
+    }
+}
+
+// One tile plus the gap after it, which is how far the row moves per item.
+int App::homeTileStride() const
+{
+    const int columns   = homeColumns();
+    const int available = logicalW_ - contentLeft_ - 80;
+    const int gap       = 20;
+    return (available - gap * (columns - 1)) / columns + gap;
+}
+
+int App::homeRowAt(int y) const
+{
+    int top = kTopBarHeight + 16 - (int)(homeScrollPx_ + 0.5f);
+    for (size_t r = 0; r < homeRows_.size(); ++r) {
+        const int height = homeRowHeight(r);
+        if (y >= top && y < top + height) return (int)r;
+        top += height;
+    }
+    return -1;
 }
 
 void App::clampHomeScroll()
@@ -4142,24 +8130,931 @@ void App::clampHomeScroll()
     if (target > maxScroll) target = maxScroll;
     if (target < 0.0f)      target = 0.0f;
     homeScrollTargetPx_ = target;
+    homeScrollPx_       = target;
+}
+
+// Home and search differ only in the style passed in.
+int App::drawShelf(const HomeRow& row, int key, int y, int left,
+                   int available, int tileWidth, bool rowFocused,
+                   HitZone::Kind zoneKind, const ShelfStyle& style)
+{
+    const int gap        = 20;
+    const int tileHeight = RowTileHeight(row, tileWidth);
+    const int rowHeight  = style.headingGap + tileHeight + style.trailing;
+
+    std::string heading = row.title;
+    render_.drawText(heading, left, y, style.heading,
+                     (rowFocused && !style.dimmed) ? Palette::Text
+                                                   : Palette::TextDim);
+    if (row.kind != HomeRow::Kind::Plain) {
+        const int wide = render_.textWidth(heading, style.heading);
+        render_.drawText(bj::ToString((int)row.items.size()),
+                         left + wide + 14, y + 6, FontSize::Body,
+                         Palette::TextDim);
+    }
+
+    const int tileTop = y + style.headingGap;
+
+    // Cut off at the right: a half tile is what says there is more.
+    const int stride = tileWidth + gap;
+    const float span = (float)((int)row.items.size() * stride - gap);
+    const SDL_Rect band = { left, tileTop, available,
+                            rowHeight - (tileTop - y) };
+    Shelf& shelf = shelfFor(key, band, span - (float)available);
+    const int slide = (int)(shelf.offset + 0.5f);
+
+    render_.pushClip(band);
+    for (int i = 0; i < (int)row.items.size(); ++i) {
+        const SDL_Rect tile = { left + i * stride - slide, tileTop,
+                                tileWidth, tileHeight };
+        if (tile.x + tileWidth < band.x) continue;
+        if (tile.x > band.x + band.w) break;
+
+        const bool focused = rowFocused && i == row.focus;
+        drawTile(row.items[(size_t)i], tile, focused && !style.dimmed);
+
+        // A shelf nobody can act on is not a target either.
+        if (!style.dimmed) {
+            noteZone({ tile.x, tile.y, tile.w, tile.h + style.trailing - 34 },
+                     zoneKind, key * 1000 + i);
+        }
+
+        if (style.badges) {
+            const SDL_Rect badge = { tile.x + tile.w - 34, tile.y + 6, 28, 28 };
+            const JfItem& marked = row.items[(size_t)i];
+
+            if (row.kind == HomeRow::Kind::OnService &&
+                render_.hasUiIconFont()) {
+                render_.fillRoundedRect(badge, 6, Palette::Accent);
+                render_.drawUiIcon(Icon::OpenIn,
+                                   { badge.x + 5, badge.y + 5, 18, 18 },
+                                   Palette::Text);
+            } else if (row.kind == HomeRow::Kind::Requestable &&
+                       marked.requestStatus == 0 && iconSeerr_ &&
+                       seerr_.configured()) {
+                // A title already asked for carries the pill instead, so
+                // it is not marked twice.
+                render_.fillRoundedRect(badge, 6, Palette::Panel);
+                drawIconFitted(iconSeerr_, { badge.x + 4, badge.y + 4, 20, 20 });
+            }
+        }
+
+        // Two lines: one clipped line loses the episode.
+        const JfItem& item = row.items[(size_t)i];
+        const Color labelColor = (focused && !style.dimmed) ? Palette::Text
+                                                            : Palette::TextDim;
+        std::string primary = item.name;
+        std::string second;
+        if (!item.seriesName.empty()) {
+            primary = item.seriesName;
+            second  = item.name;
+        } else if (item.productionYear > 0) {
+            second = YearText(item.productionYear);
+            const char* kind = (item.source == MediaSource::Seerr)
+                             ? MediaKindLabel(item) : "";
+            if (kind[0]) second += std::string("   ") + kind;
+        }
+
+        render_.drawTextClipped(primary, tile.x, tile.y + tile.h + 8,
+                                tileWidth, FontSize::Small, labelColor);
+        if (!second.empty()) {
+            render_.drawTextClipped(second, tile.x, tile.y + tile.h + 30,
+                                    tileWidth, FontSize::Small,
+                                    Palette::TextDim);
+        }
+    }
+    render_.popClip();
+    return rowHeight;
+}
+
+// ------------------------------------------------------------- the profile
+
+void App::configureWatch()
+{
+    const Profile& profile = Profiles::Current();
+    watch_.configure(&seerr_, profile.tmdbKey, profile.region);
+}
+
+void App::showProfile(Screen from)
+{
+    // Whatever the last screen was typing into is not this screen's
+    // to draw, and leaving it open put a search field over a profile.
+    if (textEntryOpen()) cancelTextEntry();
+    profileFrom_      = from;
+    screen_           = Screen::Profile;
+    profileRow_       = 1;   // 0 is a heading
+    profileScrollPx_  = 0.0f;
+    picker_           = PickerFor::None;
+    focusAdrift_      = false;
+    sidebarFocused_   = false;
+    bottomBarFocused_ = false;
+    drawerOpen_       = false;
+    errorLine_.clear();
+    configureWatch();
+}
+
+std::vector<App::ProfileRow> App::profileRows() const
+{
+    const Profile& profile = Profiles::Current();
+    std::vector<ProfileRow> rows;
+    auto add = [&rows](ProfileRow::Kind kind, const std::string& label,
+                       const std::string& value, int index) {
+        ProfileRow row;
+        row.kind  = kind;
+        row.label = label;
+        row.value = value;
+        row.index = index;
+        rows.push_back(row);
+    };
+
+    add(ProfileRow::Kind::Heading, "YOU", "", 0);
+    add(ProfileRow::Kind::Name, "Name",
+        profile.name.empty() ? "not set" : profile.name, 0);
+    add(ProfileRow::Kind::Region, "Where you are",
+        profile.region.empty() ? "not set" : profile.region, 0);
+
+#if BJ_HAS_SERVICES
+    add(ProfileRow::Kind::Heading, "WHAT YOU SUBSCRIBE TO", "", 0);
+    if (profile.region.empty()) {
+        add(ProfileRow::Kind::Note, "",
+            "Pick where you are first. Which services carry what is a "
+            "different answer in every country.", 0);
+    } else {
+        if (profile.services.empty()) {
+            add(ProfileRow::Kind::Note, "",
+                "Nothing yet. What you add here is what a search can say you "
+                "already pay for, and it is never guessed at.", 0);
+        }
+        for (size_t i = 0; i < profile.services.size(); ++i) {
+            add(ProfileRow::Kind::Service, profile.services[i].name, "Remove",
+                (int)i);
+        }
+        add(ProfileRow::Kind::AddService, "", "Add a service", 0);
+    }
+
+    add(ProfileRow::Kind::Heading, "METADATA", "", 0);
+    add(ProfileRow::Kind::Note, "",
+        "Butter and Jelly is a Jellyfin client and needs nothing else. A "
+        "TMDB key of your own is free and adds where a title is streaming, "
+        "including rentals, which a request server does not pass on.", 0);
+    add(ProfileRow::Kind::TmdbKey, "TMDB key",
+        profile.tmdbKey.empty() ? "not set"
+                                : std::string(profile.tmdbKey.size(), '*'), 0);
+#endif
+
+    add(ProfileRow::Kind::Heading, "SERVERS", "", 0);
+    {
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "%lu set up",
+                      (unsigned long)profile.servers.size());
+        add(ProfileRow::Kind::Servers, "Jellyfin", buf, 0);
+    }
+    return rows;
+}
+
+void App::revealProfileRow()
+{
+    if (profileRow_ < 0) return;
+    if ((size_t)profileRow_ >= profileRowTop_.size()) return;
+    if (profileViewHeight_ <= 0) return;
+
+    const float top    = (float)profileRowTop_[(size_t)profileRow_];
+    const float bottom = top + (float)profileRowHeight_[(size_t)profileRow_];
+    if (top < profileScrollPx_) profileScrollPx_ = top;
+    if (bottom > profileScrollPx_ + (float)profileViewHeight_) {
+        profileScrollPx_ = bottom - (float)profileViewHeight_;
+    }
+    if (profileScrollPx_ > profileMaxScrollPx_) {
+        profileScrollPx_ = profileMaxScrollPx_;
+    }
+    if (profileScrollPx_ < 0.0f) profileScrollPx_ = 0.0f;
+}
+
+void App::drawProfile()
+{
+    if (sidebarDocked_ && client_.signedIn()) drawSidebar();
+
+    if (textEntryOpen()) {
+        drawSearch();
+        if (keyboardOpen_) drawKeyboard();
+        return;
+    }
+
+    const Profile& profile = Profiles::Current();
+    const int left  = (client_.signedIn() ? contentLeft_ : 0) + 48;
+    const int width = logicalW_ - left - 48;
+    int y = kTopBarHeight + 28;
+
+    render_.drawText(profile.name.empty() ? "Your profile" : profile.name,
+                     left, y, FontSize::Title, Palette::Text);
+    {
+        const int backW = 132;
+        const SDL_Rect back = { left + width - backW, y - 4, backW, 46 };
+        noteZone(back, Action::Back);
+        render_.fillRoundedRect(back, 10, isPressed(back) ? Palette::PanelHi
+                                                          : Palette::Panel);
+        render_.drawText("Done", back.x + back.w / 2, back.y + 12,
+                         FontSize::Body, Palette::TextDim, Align::Center);
+    }
+    y += 62;
+
+    const std::vector<ProfileRow> rows = profileRows();
+    const int count  = (int)rows.size();
+    const int bottom = logicalH_ - kHintBarHeight - 12;
+
+    if (profileRow_ >= count) profileRow_ = count - 1;
+    if (profileRow_ < 0) profileRow_ = 0;
+    if (count > 0 && (rows[(size_t)profileRow_].kind == ProfileRow::Kind::Heading ||
+                      rows[(size_t)profileRow_].kind == ProfileRow::Kind::Note)) {
+        for (int at = profileRow_; at < count; ++at) {
+            if (rows[(size_t)at].kind != ProfileRow::Kind::Heading &&
+                rows[(size_t)at].kind != ProfileRow::Kind::Note) {
+                profileRow_ = at;
+                break;
+            }
+        }
+    }
+
+    const SDL_Rect clip = { left - 8, y, width + 16, bottom - y };
+    profileViewHeight_ = clip.h;
+    if (profileScrollPx_ > profileMaxScrollPx_) {
+        profileScrollPx_ = profileMaxScrollPx_;
+    }
+    if (profileScrollPx_ < 0.0f) profileScrollPx_ = 0.0f;
+
+    const int origin = y - (int)(profileScrollPx_ + 0.5f);
+    y = origin;
+    profileRowTop_.assign((size_t)count, 0);
+    profileRowHeight_.assign((size_t)count, 0);
+
+    render_.pushClip(clip);
+    clipZones(&clip);
+
+    for (int i = 0; i < count; ++i) {
+        const ProfileRow& row = rows[(size_t)i];
+        const bool focused = (i == profileRow_);
+        profileRowTop_[(size_t)i] = y - origin;
+
+        if (row.kind == ProfileRow::Kind::Heading) {
+            profileRowHeight_[(size_t)i] = 44;
+            if (y + 44 >= clip.y && y <= bottom) {
+                render_.drawText(row.label, left, y + 12, FontSize::Small,
+                                 Palette::Accent);
+                const int wide = render_.textWidth(row.label, FontSize::Small);
+                render_.fillRect({ left + wide + 16, y + 22,
+                                   width - wide - 16, 1 }, Palette::PanelHi);
+            }
+            y += 44;
+            continue;
+        }
+
+        if (row.kind == ProfileRow::Kind::Note) {
+            const int used = render_.drawTextWrapped(row.value, left, y + 4,
+                                                     width, FontSize::Small,
+                                                     Palette::TextDim, 4);
+            profileRowHeight_[(size_t)i] = used + 16;
+            y += used + 16;
+            continue;
+        }
+
+        profileRowHeight_[(size_t)i] = 86;
+        if (y + 86 < clip.y || y > bottom) { y += 86; continue; }
+
+        const SDL_Rect box = { left, y, width, 74 };
+        noteZone(box, HitZone::Kind::ProfileRow, i);
+        render_.fillRoundedRect(box, 8, focused ? Palette::PanelHi
+                                                : Palette::Panel);
+        if (focused) render_.strokeRect(box, Palette::Accent, 3);
+
+        if (row.kind == ProfileRow::Kind::Service) {
+            SDL_Texture* logo = nullptr;
+            const std::string path =
+                (row.index < (int)profile.services.size())
+                    ? profile.services[(size_t)row.index].logoPath
+                    : std::string();
+            if (!path.empty()) {
+                logo = art_->get("service" + bj::ToString(
+                                     profile.services[(size_t)row.index].id),
+                                 "logo", 48, 48,
+                                 "https://image.tmdb.org/t/p/w154" + path);
+            }
+            const SDL_Rect mark = { box.x + 16, box.y + 13, 48, 48 };
+            if (logo) drawIconFitted(logo, mark);
+            else      render_.fillRoundedRect(mark, 8, Palette::PanelHi);
+            render_.drawTextClipped(row.label, mark.x + mark.w + 16, y + 24,
+                                    width - 240, FontSize::Body,
+                                    focused ? Palette::Text : Palette::TextDim);
+            render_.drawText(row.value, box.x + box.w - 24, y + 24,
+                             FontSize::Small,
+                             focused ? Palette::Danger : Palette::TextDim,
+                             Align::Right);
+            y += 86;
+            continue;
+        }
+
+        if (!row.label.empty()) {
+            render_.drawText(row.label, box.x + 24, y + 12, FontSize::Body,
+                             focused ? Palette::Text : Palette::TextDim);
+            render_.drawTextClipped(row.value, box.x + 24, y + 40,
+                                    box.w - 220, FontSize::Small,
+                                    Palette::TextDim);
+        } else {
+            render_.drawTextClipped(row.value, box.x + 24, y + 26,
+                                    box.w - 60, FontSize::Body,
+                                    focused ? Palette::Text : Palette::TextDim);
+        }
+        y += 86;
+    }
+
+    clipZones(nullptr);
+    render_.popClip();
+
+    const int content = y - origin;
+    profileMaxScrollPx_ = (float)(content > clip.h ? content - clip.h : 0);
+    if (profileScrollPx_ > profileMaxScrollPx_) {
+        profileScrollPx_ = profileMaxScrollPx_;
+    }
+
+    if (picker_ != PickerFor::None) drawPicker();
+}
+
+
+void App::toggleService(const WatchProvider& provider)
+{
+    const Profile& profile = Profiles::Current();
+    int at = -1;
+    for (size_t i = 0; i < profile.services.size(); ++i) {
+        if (profile.services[i].id == provider.id) { at = (int)i; break; }
+    }
+
+    ProfileEdit edit = { nullptr, nullptr, nullptr, nullptr, nullptr };
+    WatchService service;
+    if (at >= 0) {
+        edit.remove = &at;
+    } else {
+        service.id       = provider.id;
+        service.name     = provider.name;
+        service.logoPath = provider.logoPath;
+        edit.add = &service;
+    }
+    Profiles::Update(ApplyProfileEdit, &edit);
+}
+
+void App::handleProfileAction(Action action)
+{
+    if (picker_ != PickerFor::None) { handlePickerAction(action); return; }
+
+    const std::vector<ProfileRow> rows = profileRows();
+    if (rows.empty()) return;
+    if (profileRow_ >= (int)rows.size()) profileRow_ = (int)rows.size() - 1;
+    if (profileRow_ < 0) profileRow_ = 0;
+
+    auto steppable = [&rows](int at) {
+        const ProfileRow::Kind kind = rows[(size_t)at].kind;
+        return kind != ProfileRow::Kind::Heading &&
+               kind != ProfileRow::Kind::Note;
+    };
+
+    switch (action) {
+        case Action::Up:
+            for (int at = profileRow_ - 1; at >= 0; --at) {
+                if (steppable(at)) { profileRow_ = at; break; }
+            }
+            revealProfileRow();
+            return;
+        case Action::Down:
+            for (int at = profileRow_ + 1; at < (int)rows.size(); ++at) {
+                if (steppable(at)) { profileRow_ = at; break; }
+            }
+            revealProfileRow();
+            return;
+        case Action::Back:
+            configureWatch();
+            screen_ = (profileFrom_ == Screen::Servers) ? Screen::Servers
+                                                        : profileFrom_;
+            if (screen_ == Screen::Servers) showServers();
+            return;
+        case Action::Accept:
+            break;
+        default:
+            return;
+    }
+
+    const ProfileRow& row = rows[(size_t)profileRow_];
+    switch (row.kind) {
+        case ProfileRow::Kind::Name:
+            beginTextEntry(KeyboardFor::ProfileName, Profiles::Current().name);
+            return;
+        case ProfileRow::Kind::Region:
+            openPicker(PickerFor::Region);
+            return;
+        case ProfileRow::Kind::AddService:
+            openPicker(PickerFor::Service);
+            return;
+        case ProfileRow::Kind::Service: {
+            const int at = row.index;
+            ProfileEdit edit = { nullptr, nullptr, nullptr, nullptr, &at };
+            Profiles::Update(ApplyProfileEdit, &edit);
+            configureWatch();
+            return;
+        }
+        case ProfileRow::Kind::TmdbKey:
+            beginTextEntry(KeyboardFor::TmdbKey, Profiles::Current().tmdbKey);
+            return;
+        case ProfileRow::Kind::Servers:
+            showServers();
+            return;
+        default:
+            return;
+    }
+}
+
+// Too long for a menu: 294 services in the United States, and about as
+// many regions.
+void App::openPicker(PickerFor what)
+{
+    picker_          = what;
+    pickerRow_       = 0;
+    pickerScrollPx_  = 0.0f;
+    pickerAll_       = false;
+    pickerError_.clear();
+    configureWatch();
+
+    if (what == PickerFor::Region && !pickerRegions_.empty()) return;
+    if (what == PickerFor::Service && !pickerProviders_.empty()) return;
+
+    if (!watch_.configured() && what == PickerFor::Service) {
+        pickerError_ = "Add a TMDB key or a request server first";
+        return;
+    }
+
+    pickerBusy_ = true;
+    pool_.submit([this, what] {
+        std::string error;
+        std::vector<WatchProvider> providers;
+        std::vector<WatchRegion>   regions;
+        const bool ok = (what == PickerFor::Region)
+                      ? watch_.regions(regions, error)
+                      : watch_.providers(providers, error);
+        pool_.post([this, what, ok, error, providers, regions] {
+            pickerBusy_ = false;
+            if (!ok) { pickerError_ = error; return; }
+            if (what == PickerFor::Region) pickerRegions_ = regions;
+            else                           pickerProviders_ = providers;
+        });
+    });
+}
+
+void App::drawPicker()
+{
+    const Profile& profile = Profiles::Current();
+
+    render_.fillRect({ 0, 0, logicalW_, logicalH_ }, Palette::Shadow);
+    const int panelW = (logicalW_ - 80 > 760) ? 760 : logicalW_ - 80;
+    const int panelH = logicalH_ - 96 - kHintBarHeight;
+    const SDL_Rect panel = { logicalW_ / 2 - panelW / 2, 48, panelW, panelH };
+    render_.fillRoundedRect(panel, 14, Palette::Panel);
+    render_.strokeRect(panel, Palette::PanelHi, 2);
+
+    const int left  = panel.x + 32;
+    const int width = panel.w - 64;
+    int y = panel.y + 28;
+
+    const bool services = (picker_ == PickerFor::Service);
+    render_.drawText(services ? "Which services do you pay for?"
+                              : "Where are you?",
+                     left, y, FontSize::Title, Palette::Text);
+    y += 44;
+    if (services) {
+        render_.drawTextClipped("Ticking one says you can watch what it "
+                                "carries. Nothing is assumed.",
+                                left, y, width, FontSize::Small,
+                                Palette::TextDim);
+        y += 32;
+    }
+
+    const SDL_Rect close = { panel.x + panel.w - 60, panel.y + 16, 44, 44 };
+    noteZone(close, Action::Back);
+    drawCross(close, isPressed(close) ? Palette::Danger : Palette::TextDim);
+
+    const int bottom = panel.y + panel.h - 20;
+
+    if (pickerBusy_) {
+        const int phase = (int)((Platform::NowMs() / 350) % 4);
+        render_.drawText(std::string("Asking") + std::string(phase, '.'),
+                         left, y + 20, FontSize::Body, Palette::TextDim);
+        return;
+    }
+    if (!pickerError_.empty()) {
+        render_.drawTextWrapped(pickerError_, left, y + 20, width,
+                                FontSize::Body, Palette::Danger, 3);
+        return;
+    }
+
+    // The tail of this list is 118 Amazon channels.
+    const int kPopular = 18;
+    const int total = services ? (int)pickerProviders_.size()
+                               : (int)pickerRegions_.size();
+    const int shown = (pickerAll_ || total <= kPopular) ? total : kPopular;
+    const int count = shown + ((shown < total) ? 1 : 0);
+
+    if (pickerRow_ >= count) pickerRow_ = count - 1;
+    if (pickerRow_ < 0) pickerRow_ = 0;
+
+    const SDL_Rect clip = { panel.x + 8, y, panel.w - 16, bottom - y };
+    if (pickerScrollPx_ > pickerMaxScrollPx_) {
+        pickerScrollPx_ = pickerMaxScrollPx_;
+    }
+    if (pickerScrollPx_ < 0.0f) pickerScrollPx_ = 0.0f;
+
+    const int origin = y - (int)(pickerScrollPx_ + 0.5f);
+    y = origin;
+
+    render_.pushClip(clip);
+    clipZones(&clip);
+
+    for (int i = 0; i < count; ++i) {
+        const bool focused = (i == pickerRow_);
+        const SDL_Rect box = { left, y, width, 62 };
+
+        if (i >= shown) {
+            noteZone(box, HitZone::Kind::PickerRow, -1);
+            if (focused) {
+                render_.fillRoundedRect(box, 8, Palette::PanelHi);
+                render_.strokeRect(box, Palette::Accent, 3);
+            }
+            char buf[64];
+            std::snprintf(buf, sizeof(buf), "Show all %d", total);
+            render_.drawText(buf, box.x + 24, y + 18, FontSize::Body,
+                             focused ? Palette::Text : Palette::TextDim);
+            y += 70;
+            continue;
+        }
+
+        if (y + 62 < clip.y || y > bottom) { y += 70; continue; }
+
+        noteZone(box, HitZone::Kind::PickerRow, i);
+        render_.fillRoundedRect(box, 8, focused ? Palette::PanelHi
+                                                : Palette::Background);
+        if (focused) render_.strokeRect(box, Palette::Accent, 3);
+
+        std::string label;
+        bool ticked = false;
+        if (services) {
+            const WatchProvider& provider = pickerProviders_[(size_t)i];
+            label  = provider.name;
+            ticked = profile.subscribesTo(provider.id);
+            if (!provider.logoPath.empty()) {
+                SDL_Texture* logo =
+                    art_->get("service" + bj::ToString(provider.id), "logo",
+                              44, 44,
+                              "https://image.tmdb.org/t/p/w154" +
+                                  provider.logoPath);
+                if (logo) {
+                    drawIconFitted(logo, { box.x + 14, box.y + 9, 44, 44 });
+                }
+            }
+        } else {
+            const WatchRegion& region = pickerRegions_[(size_t)i];
+            label  = region.name.empty() ? region.code
+                                         : region.name + "  (" + region.code + ")";
+            ticked = (profile.region == region.code);
+        }
+
+        render_.drawTextClipped(label, box.x + (services ? 70 : 24), y + 18,
+                                width - (services ? 130 : 80), FontSize::Body,
+                                focused ? Palette::Text : Palette::TextDim);
+
+        const SDL_Rect tick = { box.x + box.w - 48, box.y + 15, 32, 32 };
+        render_.strokeRect(tick, ticked ? Palette::Accent : Palette::TextDim, 2);
+        if (ticked) {
+            render_.fillRoundedRect({ tick.x + 7, tick.y + 7, 18, 18 }, 4,
+                                    Palette::Accent);
+        }
+        y += 70;
+    }
+
+    clipZones(nullptr);
+    render_.popClip();
+
+    const int content = y - origin;
+    pickerMaxScrollPx_ = (float)(content > clip.h ? content - clip.h : 0);
+    if (pickerScrollPx_ > pickerMaxScrollPx_) {
+        pickerScrollPx_ = pickerMaxScrollPx_;
+    }
+}
+
+void App::handlePickerAction(Action action)
+{
+    const bool services = (picker_ == PickerFor::Service);
+    const int total = services ? (int)pickerProviders_.size()
+                               : (int)pickerRegions_.size();
+    const int kPopular = 18;
+    const int shown = (pickerAll_ || total <= kPopular) ? total : kPopular;
+    const int count = shown + ((shown < total) ? 1 : 0);
+
+    switch (action) {
+        case Action::Back:
+            picker_ = PickerFor::None;
+            configureWatch();
+            return;
+        case Action::Up:
+            if (pickerRow_ > 0) --pickerRow_;
+            break;
+        case Action::Down:
+            if (pickerRow_ + 1 < count) ++pickerRow_;
+            break;
+        case Action::Accept:
+            if (pickerRow_ >= shown) {
+                pickerAll_ = true;
+                return;
+            }
+            if (services) {
+                if (pickerRow_ < (int)pickerProviders_.size()) {
+                    toggleService(pickerProviders_[(size_t)pickerRow_]);
+                }
+                return;
+            }
+            if (pickerRow_ < (int)pickerRegions_.size()) {
+                const std::string code = pickerRegions_[(size_t)pickerRow_].code;
+                ProfileEdit edit = { nullptr, &code, nullptr, nullptr, nullptr };
+                Profiles::Update(ApplyProfileEdit, &edit);
+                configureWatch();
+                // The service list belongs to a region.
+                pickerProviders_.clear();
+                picker_ = PickerFor::None;
+            }
+            return;
+        default:
+            return;
+    }
+
+    // Keep the focus on screen.
+    const float rowTop = (float)(pickerRow_ * 70);
+    if (rowTop < pickerScrollPx_) pickerScrollPx_ = rowTop;
+    const float rowBottom = rowTop + 70.0f;
+    const float view = (float)(logicalH_ - 96 - kHintBarHeight - 160);
+    if (rowBottom > pickerScrollPx_ + view) {
+        pickerScrollPx_ = rowBottom - view;
+    }
+    if (pickerScrollPx_ > pickerMaxScrollPx_) {
+        pickerScrollPx_ = pickerMaxScrollPx_;
+    }
+    if (pickerScrollPx_ < 0.0f) pickerScrollPx_ = 0.0f;
+}
+
+void App::drawSearchScreen()
+{
+    if (sidebarDocked_) drawSidebar();
+
+    const int left      = contentLeft_ + 32;
+    const int available = logicalW_ - left - 32;
+
+    // ---- the field ----
+    const int fieldY = kTopBarHeight + 24;
+    const SDL_Rect field = { left, fieldY, available, 74 };
+    const bool onField = searchOnField_ && !sidebarFocused_;
+    noteZone(field, HitZone::Kind::TextField, 0);
+    render_.fillRoundedRect(field, 10, onField ? Palette::PanelHi
+                                               : Palette::Panel);
+    if (onField) render_.strokeRect(field, Palette::Accent, 3);
+
+    // The glyph slot is the busy indicator, so nothing moves.
+    const SDL_Rect glyph = { field.x + 20, field.y + 21, 32, 32 };
+    if (searchRunning_) {
+        const int phase = (int)((Platform::NowMs() / 300) % 3);
+        for (int i = 0; i < 3; ++i) {
+            Color dot = Palette::Accent;
+            if (i != phase) dot.a = 100;
+            render_.fillRoundedRect({ glyph.x + i * 12, glyph.y + 13, 8, 8 },
+                                    4, dot);
+        }
+    } else if (render_.hasUiIconFont()) {
+        render_.drawUiIcon(Icon::Search, glyph, Palette::TextDim);
+    }
+
+    const std::string typed = textEntryOpen() ? searchTerm_ : searchAsked_;
+    const int textX = field.x + 68;
+    if (typed.empty()) {
+        render_.drawTextClipped("Search", textX, field.y + 24,
+                                available - 100, FontSize::Body,
+                                Palette::TextDim);
+    } else {
+        render_.drawTextClipped(typed, textX, field.y + 24, available - 100,
+                                FontSize::Body, Palette::Text);
+    }
+    if (onField) {
+        // Blinks while typing, still when merely focused.
+        const bool typing = textEntryOpen();
+        const bool lit    = !typing || ((Platform::NowMs() / 500) % 2) == 0;
+        const size_t at   = typing ? std::min(textCaret_, typed.size())
+                                   : typed.size();
+        const int caretX  = textX +
+            render_.textWidth(typed.substr(0, at), FontSize::Body) + 2;
+        if (lit && caretX < field.x + available - 24) {
+            render_.fillRect({ caretX, field.y + 22, 2, 30 },
+                             typing ? Palette::Accent : Palette::TextDim);
+        }
+    }
+
+    // The device's keyboard can be dismissed by its own gesture, leaving
+    // the field with nothing typing into it. These are the way out.
+    int keysHeight = 0;
+    if (typingDirect_) {
+        const int w = 150, h = 56, gap = 12;
+        const int by = field.y + field.h + 14;
+        const SDL_Rect done   = { field.x + field.w - w, by, w, h };
+        const SDL_Rect cancel = { done.x - w - gap, by, w, h };
+        noteZone(cancel, HitZone::Kind::TextCancel, 0);
+        noteZone(done,   HitZone::Kind::TextDone,   0);
+        drawButton(cancel, "Cancel", false);
+        drawButton(done,   "Done",   true);
+        keysHeight = h + 14;
+    }
+
+    // ---- the body ----
+    const int bodyTop    = field.y + field.h + keysHeight + 24;
+    const int bodyBottom = logicalH_ - kHintBarHeight;
+    const SDL_Rect clip  = { left - 20, bodyTop, logicalW_ - left + 20,
+                             bodyBottom - bodyTop };
+
+    // Whatever did answer stays underneath: it is still true.
+    int rowsTop = bodyTop;
+    const std::string failed = !searchLibraryError_.empty()
+        ? "Could not reach the library"
+        : (!searchRequestError_.empty() ? "Could not reach the request server"
+                                        : std::string());
+    if (!failed.empty()) {
+        const SDL_Rect row = { left, bodyTop, available, 74 };
+        render_.fillRoundedRect(row, 10, Palette::Panel);
+        render_.drawTextClipped(failed, row.x + 24, row.y + 24,
+                                available - 200, FontSize::Body,
+                                Palette::Danger);
+        const SDL_Rect again = { row.x + row.w - 156, row.y + 9, 140, 56 };
+        noteZone(again, Action::Refresh);
+        drawButton(again, "Try again", false, isPressed(again));
+        rowsTop += 98;
+    }
+
+    if (searchRows_.empty()) {
+        const int cx = left + available / 2;
+        if (searchAsked_.empty() && searchPending_.empty()) {
+            render_.drawText("Titles and people.", left, rowsTop + 20,
+                             FontSize::Body, Palette::TextDim);
+        } else if (!searchRunning_ && failed.empty()) {
+            // A request needs an id, and nobody found one.
+            render_.drawText("Nothing for \"" + searchAsked_ + "\"", cx,
+                             rowsTop + 120, FontSize::Body, Palette::TextDim,
+                             Align::Center);
+            render_.drawText("Check the spelling and try again.", cx,
+                             rowsTop + 152, FontSize::Small, Palette::TextDim,
+                             Align::Center);
+        }
+        return;
+    }
+
+    const int columns   = homeColumns();
+    const int gap       = 20;
+    const int tileWidth = (available - gap * (columns - 1)) / columns;
+
+    const Profile& profile = Profiles::Current();
+    const bool couldLookFurther = !profile.tmdbKey.empty() ||
+                                  seerr_.configured();
+    const bool libraryOnly = !searchRunning_ && !couldLookFurther &&
+                             searchRows_.size() == 1 &&
+                             searchRows_[0].kind == HomeRow::Kind::Library;
+
+    clipZones(&clip);
+    render_.pushClip(clip);
+
+    ShelfStyle style;
+    style.heading    = FontSize::Title;
+    style.headingGap = 44;
+    style.badges     = false;
+
+    // The last answer stays up while the next is in flight.
+    const bool stale = searchRunning_ && !searchRows_.empty();
+
+    int y = rowsTop - (int)(searchScrollPx_ + 0.5f);
+    for (size_t r = 0; r < searchRows_.size(); ++r) {
+        const HomeRow& row = searchRows_[r];
+        const int rowHeight = RowTileHeight(row, tileWidth) + style.headingGap +
+                              style.trailing;
+        if (y + rowHeight < clip.y) { y += rowHeight; continue; }
+        if (y > bodyBottom) { y += rowHeight; continue; }
+
+        ShelfStyle rowStyle = style;
+        rowStyle.dimmed = (row.kind == HomeRow::Kind::Unavailable) || stale;
+        const bool rowFocused = (!sidebarFocused_ && !searchOnField_ &&
+                                 (int)r == searchRow_);
+        y += drawShelf(row, (int)r, y, left, available, tileWidth, rowFocused,
+                       HitZone::Kind::SearchTile, rowStyle);
+    }
+
+    if (libraryOnly) {
+        y += 8;
+        render_.drawText("Only your library. A free TMDB key looks everywhere "
+                         "else, and costs nothing.", left, y, FontSize::Small,
+                         Palette::TextDim);
+        const int wide = render_.textWidth("Only your library. A free TMDB key "
+                                           "looks everywhere else, and costs "
+                                           "nothing.", FontSize::Small);
+        const SDL_Rect chip = { left + wide + 16, y - 12, 170, 42 };
+        if (hasPointer()) noteZone(chip, HitZone::Kind::Account, 0);
+        render_.fillRoundedRect(chip, 10, isPressed(chip) ? Palette::PanelHi
+                                                          : Palette::Panel);
+        render_.drawText("Open your profile", chip.x + chip.w / 2, chip.y + 10,
+                         FontSize::Small, Palette::TextDim, Align::Center);
+        y += 52;
+    }
+
+    render_.popClip();
+    clipZones(nullptr);
+
+    const int content = y + (int)(searchScrollPx_ + 0.5f) - rowsTop;
+    const int body    = bodyBottom - rowsTop;
+    searchMaxScrollPx_ = (float)(content > body ? content - body : 0);
+    if (searchScrollPx_ > searchMaxScrollPx_) {
+        searchScrollPx_ = searchMaxScrollPx_;
+    }
+}
+
+void App::handleSearchAction(Action action)
+{
+    if (handleServiceTabs(action)) return;
+    if (handleSidebarNav(action, true)) return;
+
+    switch (action) {
+        case Action::Accept:
+            if (searchOnField_ || searchRows_.empty()) {
+                beginTextEntry(KeyboardFor::Search, searchAsked_);
+                return;
+            }
+            break;
+        case Action::Up:
+            // Up off the top shelf is how the field is reached.
+            if (searchOnField_) return;
+            if (searchRow_ > 0) --searchRow_;
+            else                searchOnField_ = true;
+            return;
+        case Action::Down:
+            if (searchOnField_) {
+                if (!searchRows_.empty()) searchOnField_ = false;
+                return;
+            }
+            if (searchRow_ + 1 < (int)searchRows_.size()) ++searchRow_;
+            return;
+        case Action::Left:
+            if (searchOnField_) { sidebarFocused_ = true; return; }
+            if (searchRow_ < (int)searchRows_.size()) {
+                HomeRow& row = searchRows_[(size_t)searchRow_];
+                if (row.focus > 0) --row.focus;
+                else sidebarFocused_ = true;
+            }
+            return;
+        case Action::Right:
+            if (searchOnField_ || searchRow_ >= (int)searchRows_.size()) return;
+            {
+                HomeRow& row = searchRows_[(size_t)searchRow_];
+                if (row.focus + 1 < (int)row.items.size()) ++row.focus;
+            }
+            return;
+        case Action::Refresh:
+            if (!searchAsked_.empty()) runSearch(searchAsked_);
+            return;
+        case Action::Back:
+            sidebarFocused_ = true;
+            return;
+        default:
+            return;
+    }
+
+    // Accept, with the focus on a result.
+    if (searchRow_ >= (int)searchRows_.size()) return;
+    const HomeRow& row = searchRows_[(size_t)searchRow_];
+    if (row.focus < 0 || row.focus >= (int)row.items.size()) return;
+    const JfItem item = row.items[(size_t)row.focus];
+    if (openMusicItem(item, row.items, row.focus)) return;
+    detailStack_.clear();
+    openDetailItem(item);
 }
 
 void App::drawHome()
 {
-    drawSidebar();
+    if (sidebarDocked_) drawSidebar();
 
     if (homeLoading_) {
-        render_.drawText("Loading...", kSidebarWidth + 40, kTopBarHeight + 40,
+        render_.drawText("Loading...", contentLeft_ + 40, kTopBarHeight + 40,
                          FontSize::Body, Palette::TextDim);
         return;
     }
     if (homeRows_.empty()) {
-        render_.drawText("Nothing to continue yet", kSidebarWidth + 40,
+        render_.drawText("Nothing to continue yet", contentLeft_ + 40,
                          kTopBarHeight + 40, FontSize::Body, Palette::TextDim);
         return;
     }
 
-    const int left      = kSidebarWidth + 40;
+    const int left      = contentLeft_ + 40;
     const int available = logicalW_ - left - 40;
     const int columns   = homeColumns();
     const int gap       = 20;
@@ -4167,70 +9062,26 @@ void App::drawHome()
 
     const int bodyTop    = kTopBarHeight + 16;
     const int bodyBottom = logicalH_ - kHintBarHeight;
-    // Rows are taller than the screen once there are more than two of them,
-    // so the body scrolls and a row on the edge is clipped rather than
-    // dropped: seeing half of the next one is how you know it is there.
+    // A row at the edge is clipped rather than dropped: half of the next
+    // one is how you know it is there.
     const SDL_Rect clip = { left - 20, bodyTop, logicalW_ - left + 20,
                             bodyBottom - bodyTop };
-    SDL_RenderSetClipRect(sdl_, &clip);
+    clipZones(&clip);
 
     int y = bodyTop - (int)(homeScrollPx_ + 0.5f);
     for (size_t r = 0; r < homeRows_.size(); ++r) {
         const HomeRow& row = homeRows_[r];
-
-        // An episode still in a poster frame looks wrong, and a film in a
-        // 16:9 one looks like a screenshot, so the row follows its contents.
-        const bool wideRow = RowHasEpisodes(row);
-        const int tileHeight = wideRow ? (tileWidth * 9) / 16
-                                       : (tileWidth * 3) / 2;
-        const int rowHeight = tileHeight + kHomeRowChrome;
+        const int rowHeight = RowTileHeight(row, tileWidth) + kHomeRowChrome;
         if (y + rowHeight < bodyTop) { y += rowHeight; continue; }
         if (y > bodyBottom) break;
 
         const bool rowFocused = (!sidebarFocused_ && (int)r == homeRow_);
-
-        render_.drawText(row.title, left, y,
-                         FontSize::Body,
-                         rowFocused ? Palette::Text : Palette::TextDim);
-        const int tileTop = y + 34;
-
-        for (int i = 0; i < columns; ++i) {
-            const int index = row.scroll + i;
-            if (index >= (int)row.items.size()) break;
-
-            const SDL_Rect tile = { left + i * (tileWidth + gap), tileTop,
-                                    tileWidth, tileHeight };
-            const bool focused = rowFocused && index == row.focus;
-            drawTile(row.items[index], tile, focused);
-
-            // Two lines rather than one clipped one: "Series - Episode" on a
-            // single line loses the episode, which is the half that matters.
-            const JfItem& item = row.items[index];
-            const Color labelColor = focused ? Palette::Text : Palette::TextDim;
-            std::string primary = item.name;
-            std::string second;
-            if (!item.seriesName.empty()) {
-                primary = item.seriesName;
-                second  = item.name;
-            } else if (item.productionYear > 0) {
-                second = YearText(item.productionYear);
-                const char* kind = (item.source == MediaSource::Seerr)
-                                 ? MediaKindLabel(item) : "";
-                if (kind[0]) second += std::string("   ") + kind;
-            }
-
-            render_.drawTextClipped(primary, tile.x, tile.y + tile.h + 8,
-                                    tileWidth, FontSize::Small, labelColor);
-            if (!second.empty()) {
-                render_.drawTextClipped(second, tile.x, tile.y + tile.h + 30,
-                                        tileWidth, FontSize::Small,
-                                        Palette::TextDim);
-            }
-        }
-        y += rowHeight;
+        ShelfStyle style;
+        y += drawShelf(row, (int)r, y, left, available, tileWidth, rowFocused,
+                       HitZone::Kind::HomeTile, style);
     }
 
-    SDL_RenderSetClipRect(sdl_, nullptr);
+    clipZones(nullptr);
 
     // Scroll bar, so a long discovery page does not feel bottomless.
     int total = 0;
@@ -4259,44 +9110,72 @@ std::vector<App::SettingsEntry> App::settingsRows() const
     std::string serverName = client_.serverUrl();
     if (serverName.rfind("http://", 0) == 0) serverName = serverName.substr(7);
 
+    // The app's settings, not the server's, so it opens signed out too.
+    const bool signedIn = client_.signedIn();
+
+    heading("YOU");
+    rows.push_back({ SettingAction::Profile, "Profile",
+                     Profiles::Current().name.empty()
+                         ? std::string("region, services, servers")
+                         : Profiles::Current().name,
+                     "Open", false, -1 });
+
     heading("JELLYFIN");
     rows.push_back({ SettingAction::JellyfinServer, "Server",
-                     serverName.empty() ? "not set" : serverName,
-                     "Switch", false, -1 });
-    rows.push_back({ SettingAction::JellyfinAccount, "Account",
-                     client_.userName().empty() ? "not signed in" : client_.userName(),
-                     (confirmSignOut_ && Platform::NowMs() < confirmUntilMs_)
-                         ? "Press A again" : "Sign out", false, -1 });
-
-    heading("SEERR");
-    const bool manual = settings_.requestServerElsewhere;
-    rows.push_back({ SettingAction::RequestAlongside, "Automatic",
-                     manual ? "beside Jellyfin, signed in with the same account"
-                            : requestServerSummary(),
-                     "", false, manual ? 0 : 1 });
-    rows.push_back({ SettingAction::RequestElsewhere, "Manual configuration",
-                     manual ? requestServerSummary()
-                            : "another machine, or a different account",
-                     "", false, manual ? 1 : 0 });
-
-    if (manual) {
-        rows.push_back({ SettingAction::RequestAddress, "Address",
-                         seerrFormAddress_.empty() ? "not set" : seerrFormAddress_,
-                         "Change", true, -1 });
-        rows.push_back({ SettingAction::RequestUser, "User name",
-                         seerrFormUser_.empty() ? "not set" : seerrFormUser_,
-                         "Change", true, -1 });
-        rows.push_back({ SettingAction::RequestPassword, "Password",
-                         seerrFormPassword_.empty()
-                             ? "not set" : std::string(seerrFormPassword_.size(), '*'),
-                         "Change", true, -1 });
-        rows.push_back({ SettingAction::RequestTest, "Check it works",
-                         seerr_.signedIn() ? "signed in as " + seerr_.userName()
-                                           : "nothing signed in yet",
-                         "Test", true, -1 });
-        rows.push_back({ SettingAction::RequestSave, "Keep it",
-                         "signs in and remembers", "Save", true, -1 });
+                     serverName.empty() ? "none chosen" : serverName,
+                     signedIn ? "Switch" : "Choose", false, -1 });
+    if (signedIn) {
+        rows.push_back({ SettingAction::JellyfinAccount, "Account",
+                         client_.userName().empty() ? "not signed in"
+                                                    : client_.userName(),
+                         (confirmSignOut_ && Platform::NowMs() < confirmUntilMs_)
+                             ? "Press A again" : "Sign out", false, -1 });
     }
+
+    if (signedIn) {
+        heading("SEERR");
+        const Settings::RequestSetup setup = settings_.requestSetup;
+        const bool automatic = (setup == Settings::RequestSetup::Automatic);
+        const bool paired    = (setup == Settings::RequestSetup::Paired);
+        const bool manual    = (setup == Settings::RequestSetup::Manual);
+
+        rows.push_back({ SettingAction::RequestAlongside, "Automatic",
+                         automatic ? requestServerSummary()
+                                   : "found beside Jellyfin, same account",
+                         "", false, automatic ? 1 : 0 });
+        rows.push_back({ SettingAction::RequestPaired, "Same account, my address",
+                         paired ? requestServerSummary()
+                                : "one Seerr behind another name, signed in "
+                                  "with the Jellyfin account",
+                         "", false, paired ? 1 : 0 });
+        rows.push_back({ SettingAction::RequestElsewhere, "Its own account",
+                         manual ? requestServerSummary()
+                                : "another machine, or a Seerr login of its own",
+                         "", false, manual ? 1 : 0 });
+
+        if (paired || manual) {
+            rows.push_back({ SettingAction::RequestAddress, "Address",
+                             seerrFormAddress_.empty() ? "not set" : seerrFormAddress_,
+                             "Change", true, -1 });
+        }
+        if (manual) {
+            rows.push_back({ SettingAction::RequestUser, "User name",
+                             seerrFormUser_.empty() ? "not set" : seerrFormUser_,
+                             "Change", true, -1 });
+            rows.push_back({ SettingAction::RequestPassword, "Password",
+                             seerrFormPassword_.empty()
+                                 ? "not set" : std::string(seerrFormPassword_.size(), '*'),
+                             "Change", true, -1 });
+        }
+        if (paired || manual) {
+            rows.push_back({ SettingAction::RequestTest, "Check it works",
+                             seerr_.signedIn() ? "signed in as " + seerr_.userName()
+                                               : "nothing signed in yet",
+                             "Test", true, -1 });
+            rows.push_back({ SettingAction::RequestSave, "Keep it",
+                             "signs in and remembers", "Save", true, -1 });
+        }
+    }   // Seerr and the account both need one
 
     heading("VIDEO");
     int height = settings_.playbackHeight;
@@ -4324,20 +9203,31 @@ std::vector<App::SettingsEntry> App::settingsRows() const
                      bj::ToString(settings_.audioBitrate) + " kbit/s",
                      "Change", false, -1 });
 
+#if BJ_HANDHELD
+    rows.push_back({ SettingAction::VideoAudioWhenLocked,
+                     "Keep playing when locked",
+                     settings_.videoAudioWhenLocked
+                         ? "on: a film carries on with the screen off"
+                         : "off: locking the screen stops a film",
+                     "", false, settings_.videoAudioWhenLocked ? 1 : 0 });
+#endif
+
     heading("DIAGNOSTICS");
-    rows.push_back({ SettingAction::Diagnostics, "Playback timings",
+    rows.push_back({ SettingAction::Diagnostics, "Debug log",
                      settings_.diagnostics
-                         ? "on: writing decode and draw times to log.txt"
+                         ? "on: writing everything it can to log.txt"
                          : "off",
                      "", false, settings_.diagnostics ? 1 : 0 });
     rows.push_back({ SettingAction::DiagnosticsNote, "",
-                     "Measures how long each frame takes and writes it to "
-                     "log.txt on this device, with the titles being played. "
-                     "Nothing is sent anywhere. Leave it off unless you are "
-                     "chasing a problem.", "", true, -1 });
+                     "Records every request, every playback decision and how "
+                     "long each frame takes, into log.txt on this device. "
+                     "Server addresses and the titles being played end up in "
+                     "there; passwords and tokens do not. Nothing is sent "
+                     "anywhere. Leave it off unless you are chasing a "
+                     "problem, or someone asked you for a log.", "", true, -1 });
 
     heading("ABOUT");
-    rows.push_back({ SettingAction::About, std::string(kAppName),
+    rows.push_back({ SettingAction::About, std::string(kAppTitle),
                      "Version " + std::string(kAppVersion), "Credits", false, -1 });
     return rows;
 }
@@ -4358,21 +9248,30 @@ int App::nextSettingsRow(const std::vector<SettingsEntry>& rows,
 
 void App::drawSettings()
 {
-    drawSidebar();
+    const bool withSidebar = client_.signedIn();
+    if (sidebarDocked_ && withSidebar) drawSidebar();
 
-    // Typing an address takes the whole pane: the list behind a keyboard is
-    // unreadable and there is nothing to read on it anyway.
-    if (keyboardOpen_ && keyboardFor_ != KeyboardFor::Search) {
+    if (textEntryOpen() && keyboardFor_ != KeyboardFor::Search) {
         drawSearch();
-        drawKeyboard();
+        if (keyboardOpen_) drawKeyboard();
         return;
     }
 
-    const int left  = kSidebarWidth + 48;
+    const int left  = (withSidebar ? contentLeft_ : 0) + 48;
     const int width = logicalW_ - left - 48;
     int y = kTopBarHeight + 28;
 
     render_.drawText("Settings", left, y, FontSize::Title, Palette::Text);
+
+    if (!withSidebar) {
+        const int backW = 132;
+        const SDL_Rect back = { left + width - backW, y - 4, backW, 46 };
+        noteZone(back, Action::Back);
+        render_.fillRoundedRect(back, 10, isPressed(back) ? Palette::PanelHi
+                                                          : Palette::Panel);
+        render_.drawText("Servers", back.x + back.w / 2, back.y + 12,
+                         FontSize::Body, Palette::TextDim, Align::Center);
+    }
     y += 62;
 
     const std::vector<SettingsEntry> rows = settingsRows();
@@ -4380,43 +9279,44 @@ void App::drawSettings()
     if (settingsRow_ >= count) settingsRow_ = count - 1;
     if (settingsRow_ < 0) settingsRow_ = 0;
 
-    // Same trick as the sidebar: the rows are a fixed pitch, so keeping the
-    // selected one on screen is a first-visible index.
+    // By pixels, not by whichever row is chosen.
     const int bottom = logicalH_ - kHintBarHeight - 12;
-    auto rowHeight = [&rows](int at) {
-        switch (rows[(size_t)at].action) {
-            case SettingAction::Heading:         return 44;
-            case SettingAction::DiagnosticsNote: return 96;
-            default:                             return 86;
-        }
-    };
+    const SDL_Rect clip = { left - 8, y, width + 16, bottom - y };
+    settingsViewHeight_ = clip.h;
 
-    // Headings make the rows uneven, so the first visible one is found by
-    // walking up from the selection until it fits rather than by division.
-    if (settingsRow_ < settingsScroll_) settingsScroll_ = settingsRow_;
-    for (;;) {
-        int used = 0;
-        for (int at = settingsScroll_; at <= settingsRow_; ++at) used += rowHeight(at);
-        if (used <= bottom - y || settingsScroll_ >= settingsRow_) break;
-        ++settingsScroll_;
+    if (settingsScrollPx_ > settingsMaxScrollPx_) {
+        settingsScrollPx_ = settingsMaxScrollPx_;
     }
-    if (settingsScroll_ < 0) settingsScroll_ = 0;
+    if (settingsScrollPx_ < 0.0f) settingsScrollPx_ = 0.0f;
 
-    for (int i = settingsScroll_; i < count; ++i) {
-        // A heading and its rule, which nothing lands on.
-        // Explanatory text, wrapped, with no box and nothing to select.
+    const int origin = y - (int)(settingsScrollPx_ + 0.5f);
+    y = origin;
+
+    settingsRowTop_.assign((size_t)count, 0);
+    settingsRowHeight_.assign((size_t)count, 0);
+
+    render_.pushClip(clip);
+    clipZones(&clip);
+
+    for (int i = 0; i < count; ++i) {
+        settingsRowTop_[(size_t)i] = y - origin;
+        // Wrapped text, no box, nothing to select.
         if (rows[(size_t)i].action == SettingAction::DiagnosticsNote) {
             const int noteWidth = width - 56;
             const int used = render_.drawTextWrapped(rows[(size_t)i].value,
                                                      left + 28, y + 4, noteWidth,
                                                      FontSize::Small,
                                                      Palette::TextDim, 4);
+            settingsRowHeight_[(size_t)i] = used + 18;
             y += used + 18;
             continue;
         }
 
         if (rows[(size_t)i].action == SettingAction::Heading) {
-            if (y + 44 > bottom) break;
+            settingsRowHeight_[(size_t)i] = 44;
+            // Measured, not drawn: the weakest console pays for every
+            // string it lays out.
+            if (y + 44 < clip.y || y > bottom) { y += 44; continue; }
             render_.drawText(rows[(size_t)i].label, left, y + 12,
                              FontSize::Small, Palette::Accent);
             const int textWidth = render_.textWidth(rows[(size_t)i].label,
@@ -4427,13 +9327,13 @@ void App::drawSettings()
             continue;
         }
 
-        if (y + 74 > bottom) break;
+        settingsRowHeight_[(size_t)i] = 86;
+        if (y + 86 < clip.y || y > bottom) { y += 86; continue; }
         const bool focused = (!sidebarFocused_ && i == settingsRow_);
 
-        // A row belonging to the form is inset, so it reads as part of the
-        // choice above it rather than another setting.
         const int inset = rows[i].indented ? 28 : 0;
         const SDL_Rect box = { left + inset, y, width - inset, 74 };
+        noteZone(box, HitZone::Kind::SettingRow, (int)i);
         render_.fillRoundedRect(box, 8, focused ? Palette::PanelHi : Palette::Panel);
         if (focused) render_.strokeRect(box, Palette::Accent, 3);
 
@@ -4444,13 +9344,11 @@ void App::drawSettings()
             render_.drawTextClipped(rows[i].value, textX, y + 40, box.w - 220,
                                     FontSize::Small, Palette::TextDim);
         } else {
-            // A row that is only its action, centred against the box.
+            // A row that is only its action, centered against the box.
             render_.drawTextClipped(rows[i].value, textX, y + 26, box.w - 220,
                                     FontSize::Small, Palette::TextDim);
         }
         if (rows[i].radio >= 0) {
-            // A ring with the background punched out of it, and a dot in
-            // the middle for the option in force.
             const int size = 24;
             const int rx = box.x + box.w - 24 - size;
             const int ry = y + (74 - size) / 2;
@@ -4472,8 +9370,17 @@ void App::drawSettings()
         y += 86;
     }
 
-    // Typing an address, then waiting on the code, both happen over the top
-    // of the list rather than on a screen of their own.
+    clipZones(nullptr);
+    render_.popClip();
+
+    // Measured, not predicted: the note wraps to the pane's width.
+    const int content = y - origin;
+    settingsMaxScrollPx_ =
+        (float)(content > clip.h ? content - clip.h : 0);
+    if (settingsScrollPx_ > settingsMaxScrollPx_) {
+        settingsScrollPx_ = settingsMaxScrollPx_;
+    }
+
 
     if (!seerrCode_.empty()) {
         const SDL_Rect panel = { left, kTopBarHeight + 28, width,
@@ -4502,25 +9409,37 @@ void App::drawAbout()
 
     struct Line { const char* text; bool dim; };
     const Line lines[] = {
+        // One branch per target: they share no decoder, text backend or
+        // network stack.
         { "Built with", true },
 #if defined(__WIIU__)
         { "devkitPro and wut  -  toolchain and Cafe OS headers", false },
         { "SDL2 for Wii U  -  windowing, input, audio", false },
+        { "mpg123  -  MP3 decoding", false },
+        { "SDL_ttf and SDL_image  -  text and artwork", false },
+        { "libcurl and Mbed TLS  -  HTTPS", false },
 #elif defined(_XENON)
         { "OXDK  -  toolchain, XEX2 and the Xenon ABI", false },
         { "SDL2x360  -  windowing, input, audio", false },
-#else
-        { "SDL2  -  windowing, input, audio", false },
-#endif
-#if defined(_XENON)
-        // Different libraries under here, and they deserve the credit the
-        // ones they stand in for get on the other console.
         { "FFmpeg  -  H.264 decoding", false },
         { "minimp3  -  MP3 decoding", false },
         { "stb_truetype and stb_image  -  text and artwork", false },
+#elif defined(_XBOX)
+        { "OXDK  -  toolchain and the 2003 XDK", false },
+        { "RXDK-SDL2x  -  windowing, input, audio", false },
+        { "FFmpeg  -  H.264 decoding", false },
+        { "minimp3  -  MP3 decoding", false },
+        { "stb_truetype and stb_image  -  text and artwork", false },
+#elif defined(__ANDROID__)
+        { "SDL2  -  windowing, input, audio", false },
+        { "MediaCodec  -  H.264, HEVC and audio decoding", false },
+        { "stb_truetype and stb_image  -  text and artwork", false },
+        { "libcurl and Mbed TLS  -  HTTPS", false },
 #else
-        { "mpg123  -  MP3 decoding", false },
+        { "SDL2  -  windowing, input, audio", false },
+        { "FFmpeg  -  H.264, HEVC and audio decoding", false },
         { "SDL_ttf and SDL_image  -  text and artwork", false },
+        { "libcurl  -  HTTPS", false },
 #endif
         { "cJSON  -  JSON parsing", false },
         { "Noto Sans  -  SIL Open Font License", false },
@@ -4534,15 +9453,31 @@ void App::drawAbout()
         { "Sean Barrett  -  the stb libraries", false },
         { "lieff  -  minimp3", false },
         { "The Free60 and libxenon projects", false },
+#elif defined(_XBOX)
+        { "Team Resurgent  -  RXDK-SDL2x", false },
+        { "Sean Barrett  -  the stb libraries", false },
+        { "lieff  -  minimp3", false },
+        { "The xbdev and XboxDev communities", false },
+#elif defined(__ANDROID__)
+        { "Sean Barrett  -  the stb libraries", false },
 #endif
         { "The Jellyfin project", false },
         { "The Seerr project", false },
-        { "Kenney  -  the input prompt glyphs", false },
+        { "Kenney  -  the input prompt glyphs and player icons", false },
+        { "Google  -  Material Icons", false },
+        { "", true },
+        // Owed wherever a request server is set up: the artwork on those
+        // pages comes from TMDB's own servers.
+        { "This product uses the TMDB API but is not endorsed", true },
+        { "or certified by TMDB.", true },
+        { "", true },
+        { "An unofficial client. Not affiliated with, endorsed by", true },
+        { "or supported by the Jellyfin or Seerr projects.", true },
+        { "Their names and marks belong to them.", true },
     };
 
-    // The credits are as long as the platform's dependency list, and the
-    // screen is as short as 480 lines, so the pitch follows what is left
-    // rather than being fixed. The margin keeps it out of a TV's overscan.
+    // The pitch follows what is left, since the screen is as short as 480
+    // lines. The margin keeps it out of a TV's overscan.
     const int top    = kTopBarHeight + 12;
     const int margin = kHintBarHeight + 12;
     const int count  = (int)(sizeof(lines) / sizeof(lines[0]));
@@ -4576,17 +9511,16 @@ void App::drawAbout()
                      Palette::AccentWarm, Align::Center);
     y += smallHeight + 12;
 
-    // On a 480 line screen the list does not fit however tight the pitch, so
-    // it splits into two columns rather than running off the bottom.
+    // At 480 lines it does not fit however tight the pitch.
     const int rows = (pitch * count <= forCredits) ? count : (count + 1) / 2;
-    const int columnCentres[2] = { rows == count ? cx : logicalW_ / 4,
+    const int columnCenters[2] = { rows == count ? cx : logicalW_ / 4,
                                    rows == count ? cx : (logicalW_ * 3) / 4 };
 
     const int creditsTop = y;
     for (int i = 0; i < count; ++i) {
         if (!lines[i].text[0]) continue;
         const int column = i / rows;
-        render_.drawText(lines[i].text, columnCentres[column],
+        render_.drawText(lines[i].text, columnCenters[column],
                          creditsTop + (i % rows) * pitch, FontSize::Small,
                          lines[i].dim ? Palette::TextDim : Palette::Text,
                          Align::Center);
@@ -4595,13 +9529,13 @@ void App::drawAbout()
 
 void App::drawSearch()
 {
-    const int left = kSidebarWidth + 40;
+    const int left = contentLeft_ + 40;
     const SDL_Rect box = { left, kTopBarHeight + 16, logicalW_ - left - 40, 56 };
     render_.fillRoundedRect(box, 8, Palette::Panel);
     render_.strokeRect(box, Palette::Accent, 2);
 
     const char* empty = "Press A to search";
-    if (keyboardOpen_) {
+    if (textEntryOpen()) {
         switch (keyboardFor_) {
             case KeyboardFor::RequestServerAddress:
                 empty = "Address of your Seerr server"; break;
@@ -4609,33 +9543,275 @@ void App::drawSearch()
                 empty = "Your Seerr user name"; break;
             case KeyboardFor::RequestPassword:
                 empty = "Password"; break;
+            case KeyboardFor::SignInUser:
+                empty = "Your Jellyfin user name"; break;
+            case KeyboardFor::SignInPassword:
+                empty = "Password"; break;
             case KeyboardFor::ServerAddress:
                 empty = "Address of your Jellyfin server"; break;
+            case KeyboardFor::ServerLabel:
+                empty = "What to call this server"; break;
+            case KeyboardFor::ServerEndpoint:
+                empty = "Another address for this server"; break;
+            case KeyboardFor::ProfileName:
+                empty = "What to call you"; break;
+            case KeyboardFor::TmdbKey:
+                empty = "Your TMDB key"; break;
+            case KeyboardFor::ServerSeerr:
+                empty = "Address of this server's Seerr"; break;
             case KeyboardFor::Search:
-                empty = "Pick letters with A"; break;
+                empty = keyboardOpen_ ? "Pick letters with A" : "Type a search";
+                break;
         }
     }
     std::string typed = searchTerm_;
-    if (keyboardFor_ == KeyboardFor::RequestPassword) {
+    if (keyboardFor_ == KeyboardFor::RequestPassword ||
+        keyboardFor_ == KeyboardFor::SignInPassword) {
         typed.assign(searchTerm_.size(), '*');
     }
     const std::string shown = !typed.empty() ? typed : empty;
     render_.drawTextClipped(shown, box.x + 16, box.y + 14, box.w - 32,
                             FontSize::Body,
                             searchTerm_.empty() ? Palette::TextDim : Palette::Text);
+
+    if (textEntryOpen() && ((Platform::NowMs() / 500) % 2) == 0) {
+        const size_t at = std::min(textCaret_, typed.size());
+        const int caretX = box.x + 16 +
+            render_.textWidth(typed.substr(0, at), FontSize::Body) + 2;
+        if (caretX < box.x + box.w - 16) {
+            render_.fillRect({ caretX, box.y + 12, 2, 30 }, Palette::Accent);
+        }
+    }
+
+    // The way out when the device's keyboard is dismissed by its own
+    // gesture. Tapping the field brings it back.
+    if (!typingDirect_) return;
+    noteZone(box, HitZone::Kind::TextField, 0);
+
+    const int w = 150, h = 56, gap = 12;
+    const int y = box.y + box.h + 14;
+    const SDL_Rect done   = { box.x + box.w - w, y, w, h };
+    const SDL_Rect cancel = { done.x - w - gap, y, w, h };
+    noteZone(cancel, HitZone::Kind::TextCancel, 0);
+    noteZone(done,   HitZone::Kind::TextDone,   0);
+    drawButton(cancel, "Cancel", false);
+    drawButton(done,   "Done",   true);
+}
+
+// Shared with the drawing so the scroll maths and the layout agree.
+int App::trackHeaderHeight() const
+{
+    const int width = logicalW_ - (contentLeft_ + 40) - 40;
+    return (width < 620 ? kTrackHeaderSize : kTrackHeaderSizeWide);
+}
+
+int App::drawAlbumHeader(int top, int left, int width)
+{
+    const std::string backdropId  = curAlbum_.backdropOwner();
+    const std::string backdropTag = curAlbum_.backdrop();
+
+    const int cover  = width < 620 ? 150 : 210;
+    const int height = trackHeaderHeight() - 16;
+
+    if (!backdropTag.empty() && !backdropId.empty()) {
+        const SDL_Rect band = { 0, top - 12, logicalW_, height + 12 };
+        const std::string url = client_.imageUrl(backdropId, backdropTag,
+                                                 logicalW_, band.h, "Backdrop");
+        if (SDL_Texture* tex = art_->get(backdropId, backdropTag,
+                                         logicalW_, band.h, url)) {
+            render_.pushClip(band);
+            render_.drawTextureCover(tex, band);
+            // Heavier than a film's: a track list is text all the way down.
+            render_.fillGradient(band, Palette::Background, true, 232, 122);
+            render_.popClip();
+        }
+
+        const std::string logoId  = curAlbum_.logoOwner();
+        const std::string logoTag = curAlbum_.logo();
+        if (!logoTag.empty() && !logoId.empty() && width > 620) {
+            const int logoW = logicalW_ / 4;
+            const int logoH = height / 2;
+            const std::string logoUrl = client_.imageUrl(logoId, logoTag,
+                                                         logoW, logoH, "Logo");
+            if (SDL_Texture* logo = art_->get(logoId, logoTag, logoW, logoH,
+                                              logoUrl)) {
+                int w = 0, h = 0;
+                SDL_QueryTexture(logo, nullptr, nullptr, &w, &h);
+                if (w > 0 && h > 0) {
+                    double scale = (double)logoW / (double)w;
+                    const double byHeight = (double)logoH / (double)h;
+                    if (byHeight < scale) scale = byHeight;
+                    const SDL_Rect at = { logicalW_ - (int)(w * scale) - 60,
+                                          top + (height - (int)(h * scale)) / 2,
+                                          (int)(w * scale), (int)(h * scale) };
+                    SDL_RenderCopy(sdl_, logo, nullptr, &at);
+                }
+            }
+        }
+    }
+
+    const SDL_Rect box = { left, top, cover, cover };
+    render_.fillRoundedRect(box, 8, Palette::Panel);
+    const std::string artId = curAlbum_.id.empty() ? curParentId_ : curAlbum_.id;
+    if (SDL_Texture* tex = art_->get(artId, curAlbum_.primaryTag,
+                                     cover, cover)) {
+        render_.drawTextureCover(tex, box);
+    }
+
+    const int textX = left + cover + 24;
+    const int textW = width - cover - 24;
+    int y = top + 4;
+
+    y += render_.drawTextWrapped(curTitle_, textX, y, textW, FontSize::Huge,
+                                 Palette::Text, 2);
+    y += 4;
+
+    const std::string by = curAlbum_.albumArtist.empty()
+                         ? (items_.empty() ? std::string()
+                                           : items_.front().albumArtist)
+                         : curAlbum_.albumArtist;
+    if (!by.empty()) {
+        render_.drawTextClipped(by, textX, y, textW, FontSize::Body,
+                                Palette::Text);
+        y += 34;
+    }
+
+    int seconds = 0;
+    for (const JfItem& track : items_) seconds += track.runtimeSeconds();
+    std::string summary = bj::ToString((int)items_.size());
+    summary += items_.size() == 1 ? " track" : " tracks";
+    if (seconds > 0) summary += "   " + RuntimeText(seconds);
+    const std::string year = YearText(curAlbum_.productionYear);
+    if (!year.empty()) summary += "   " + year;
+    if (!curAlbum_.genres.empty()) summary += "   " + curAlbum_.genres;
+    render_.drawTextClipped(summary, textX, y, textW, FontSize::Small,
+                            Palette::TextDim);
+    y += 34;
+
+    // Play, shuffle and favorite, the same circles the film page uses.
+    struct Deed { const char* icon; Action action; bool primary; bool lit; };
+    const Deed deeds[] = {
+        { Icon::Play,    Action::Menu,    true,  false },
+        { Icon::Shuffle, Action::Options, false, false },
+        { Icon::Heart,   Action::None,    false, curAlbum_.isFavorite },
+    };
+    const int side = SchemeIsTouch(inputScheme_) ? 64 : 50;
+    const int gap  = 14;
+    for (int i = 0; i < 3; ++i) {
+        if (deeds[i].action == Action::None) continue;   // nothing behind it yet
+        const SDL_Rect at = { textX + i * (side + gap), y, side, side };
+        if (SchemeIsTouch(inputScheme_)) noteZone(at, deeds[i].action);
+
+        const bool down = isPressed(at);
+        if (deeds[i].primary) {
+            render_.fillRoundedRect(at, side / 2,
+                                    down ? Palette::Text : Palette::Accent);
+        } else if (down) {
+            render_.fillRoundedRect(at, side / 2, Palette::PanelHi);
+        }
+        Color ink = Palette::TextDim;
+        if (deeds[i].primary)  ink = down ? Palette::Accent : Palette::Background;
+        else if (down)         ink = Palette::Text;
+        else if (deeds[i].lit) ink = Palette::Accent;
+
+        const SDL_Rect glyph = { at.x + side / 4, at.y + side / 4,
+                                 side / 2, side / 2 };
+        render_.drawUiIcon(deeds[i].icon, glyph, ink);
+    }
+
+    return trackHeaderHeight();
+}
+
+void App::drawTrackList()
+{
+    const int left  = contentLeft_ + 40;
+    const int width = logicalW_ - left - 40;
+    const int bodyTop = kTopBarHeight + 24;
+    const int bottom  = logicalH_ - kHintBarHeight - 12;
+
+    const SDL_Rect clip = { left - 8, bodyTop, width + 16, bottom - bodyTop };
+    clipZones(&clip);
+
+    int top = bodyTop - (int)(gridScrollPx_ + 0.5f);
+
+    // Absent when the list is every song rather than one record.
+    const bool oneRecord = !navStack_.empty();
+    if (oneRecord) top += drawAlbumHeader(top, left, width);
+
+    const int rowHeight = kTrackRowHeight;
+
+    for (int i = 0; i < (int)items_.size(); ++i) {
+        const int y = top + i * rowHeight;
+        if (y + rowHeight < bodyTop) continue;
+        if (y > bottom) break;
+
+        const JfItem& track = items_[(size_t)i];
+        const bool focused = (i == itemIndex_ && !sidebarFocused_);
+        const bool playing = (player_ && player_->audioOnly() &&
+                              track.id == playingItem_.id);
+
+        const SDL_Rect row = { left, y, width, rowHeight - 6 };
+        noteZone(row, HitZone::Kind::Tile, i);
+        if (focused) {
+            render_.fillRoundedRect(row, 8, Palette::PanelHi);
+            render_.strokeRect(row, Palette::Accent, 3);
+        }
+
+        const Color title = playing ? Palette::Accent
+                          : focused ? Palette::Text : Palette::TextDim;
+
+        // The number, or a mark where the track that is playing sits.
+        char number[16];
+        if (playing) std::snprintf(number, sizeof(number), ">");
+        else if (track.indexNumber > 0) {
+            std::snprintf(number, sizeof(number), "%d", track.indexNumber);
+        } else {
+            std::snprintf(number, sizeof(number), "%d", i + 1);
+        }
+        render_.drawText(number, left + 40, y + 12, FontSize::Body,
+                         playing ? Palette::Accent : Palette::TextDim,
+                         Align::Right);
+
+        const int titleX = left + 60;
+        const int lengthW = 70;
+        // Artist beside the title, not under it: a row is one line high.
+        int titleW = width - 60 - lengthW - 24;
+        if (!oneRecord && !track.albumArtist.empty()) titleW = titleW * 3 / 5;
+        render_.drawTextClipped(track.name, titleX, y + 12, titleW,
+                                FontSize::Body, title);
+        if (!oneRecord && !track.albumArtist.empty()) {
+            render_.drawTextClipped(track.albumArtist, titleX + titleW + 16,
+                                    y + 13, width - 60 - titleW - lengthW - 40,
+                                    FontSize::Small, Palette::TextDim);
+        }
+
+        const int seconds = track.runtimeSeconds();
+        if (seconds > 0) {
+            char length[16];
+            std::snprintf(length, sizeof(length), "%d:%02d",
+                          seconds / 60, seconds % 60);
+            render_.drawText(length, left + width - 12, y + 14, FontSize::Small,
+                             Palette::TextDim, Align::Right);
+        }
+    }
+
+    clipZones(nullptr);
 }
 
 void App::drawBrowse()
 {
-    drawSidebar();
+    if (sidebarDocked_) drawSidebar();
 
-    const bool searching = onSearchScreen();
-    if (searching) drawSearch();
-    if (searching && keyboardOpen_) { drawKeyboard(); return; }
+    if (onSearchScreen()) {
+        if (keyboardOpen_) { drawSearch(); drawKeyboard(); return; }
+        drawSearchScreen();
+        return;
+    }
+    const bool searching = false;
 
     // ---- grid ----
     if (itemsLoading_) {
-        render_.drawText("Loading...", kSidebarWidth + 40, kTopBarHeight + 40,
+        render_.drawText("Loading...", contentLeft_ + 40, kTopBarHeight + 40,
                          FontSize::Body, Palette::TextDim);
         return;
     }
@@ -4657,16 +9833,17 @@ void App::drawBrowse()
         } else {
             message = "This library is empty";
         }
-        render_.drawText(message, kSidebarWidth + 40,
+        render_.drawText(message, contentLeft_ + 40,
                          kTopBarHeight + (searching ? 100 : 40),
                          FontSize::Body, color);
         return;
     }
 
+    if (curKind_ == LevelKind::Tracks) { drawTrackList(); return; }
+
     const GridMetrics g = gridMetrics();
 
-    // Breadcrumb: the sidebar already names the library, so this shows only
-    // the path taken inside it.
+    // The sidebar already names the library, so this is the path inside it.
     if (!navStack_.empty()) {
         const std::string path = breadcrumb();
         if (!path.empty()) {
@@ -4681,11 +9858,10 @@ void App::drawBrowse()
     const int bodyTop    = g.originY;
     const int bodyBottom = logicalH_ - kHintBarHeight - 8;
 
-    // Clip to the body so a half-scrolled row cannot paint over the top bar
-    // or the hints. SDL scales the clip rect with the logical size for us.
+    // Or a half-scrolled row paints over the top bar.
     const SDL_Rect clip = { g.originX - 12, bodyTop,
                             logicalW_ - g.originX + 12, bodyBottom - bodyTop };
-    SDL_RenderSetClipRect(sdl_, &clip);
+    clipZones(&clip);
 
     // Draw only the rows the scroll position can actually reveal.
     const int totalRows = ((int)items_.size() + g.columns - 1) / g.columns;
@@ -4705,13 +9881,12 @@ void App::drawBrowse()
 
         const bool focused = (i == itemIndex_ && !sidebarFocused_);
 
-        // Episode stills are wide, so a shorter fill height still gives the
-        // server enough pixels without shipping an oversized image.
         drawTile(items_[i], tile, focused);
+        // The two label lines below the artwork are part of the target.
+        noteZone({ tile.x, tile.y, tile.w, tile.h + 52 },
+                 HitZone::Kind::Tile, i);
 
         const Color labelColor = focused ? Palette::Text : Palette::TextDim;
-        // Episodes read as "3. Title" with the runtime underneath; everything
-        // else is title over year.
         std::string primaryLabel = items_[i].name;
         std::string secondLabel;
 
@@ -4722,10 +9897,10 @@ void App::drawBrowse()
                 primaryLabel = std::string(prefix) + items_[i].name;
             }
             secondLabel = RuntimeText(items_[i].runtimeSeconds());
+        } else if (!items_[i].albumArtist.empty()) {
+            secondLabel = items_[i].albumArtist;
         } else {
             secondLabel = YearText(items_[i].productionYear);
-            // Discovery mixes films and shows in one grid, so each says
-            // which it is.
             const char* kind = (activeSource_ == MediaSource::Seerr)
                              ? MediaKindLabel(items_[i]) : "";
             if (kind[0]) {
@@ -4743,7 +9918,7 @@ void App::drawBrowse()
         }
     }
 
-    SDL_RenderSetClipRect(sdl_, nullptr);
+    clipZones(nullptr);
 
     // Scroll bar, drawn only when the library does not fit on one screen.
     const int bodyHeight = bodyBottom - bodyTop;
@@ -4762,18 +9937,166 @@ void App::drawBrowse()
     if (browseMenuOpen_) drawBrowseMenu();
 }
 
+// Each stands for the action its hint names, so the handlers are unchanged.
+int App::drawActionRow(const ActionButton* buttons, int count, int x, int y,
+                       int width)
+{
+    if (count <= 0) return 0;
+
+    const int gap = 12;
+    const int height = 46;
+    int cursor = x;
+    int rowTop = y;
+    int used = height;
+
+    for (int i = 0; i < count; ++i) {
+        const int label = render_.textWidth(buttons[i].label, FontSize::Small);
+        const int boxW = label + 40;
+
+        if (cursor > x && cursor + boxW > x + width) {
+            cursor  = x;
+            rowTop += height + gap;
+            used   += height + gap;
+        }
+
+        const SDL_Rect box = { cursor, rowTop, boxW, height };
+        noteZone(box, buttons[i].action);
+        drawButton(box, buttons[i].label, buttons[i].primary);
+        cursor += boxW + gap;
+    }
+    return used;
+}
+
+int App::drawDetailHero(bool stacked)
+{
+    const std::string backdropId  = detailItem_.backdropOwner();
+    const std::string backdropTag = detailItem_.backdrop();
+    if (backdropTag.empty() || backdropId.empty()) return 0;
+
+    // A header upright, the background when wide: the same picture doing
+    // a different job.
+    const int body = logicalH_ - kTopBarHeight;
+    int height = body;
+    if (stacked) {
+        height = (logicalW_ * 9) / 16;
+        const int ceiling = (body * 2) / 5;
+        if (height > ceiling) height = ceiling;
+    }
+    if (height < 120) return 0;
+
+    const std::string url = client_.imageUrl(backdropId, backdropTag,
+                                             logicalW_, height, "Backdrop");
+    SDL_Texture* tex = art_->get(backdropId, backdropTag,
+                                 logicalW_, height, url);
+    if (!tex) return 0;
+
+    const SDL_Rect box = { 0, kTopBarHeight, logicalW_, height };
+    render_.drawTextureCover(tex, box);
+
+    if (stacked) {
+        render_.fillGradient(box, Palette::Background, false, 40, 255);
+        return height;
+    }
+
+    // Sideways instead: heavy under the text, opening up on the right
+    // where nothing is written.
+    const int solidTo = (logicalW_ * 3) / 5;   // where the text runs out
+    render_.fillRect({ 0, box.y, solidTo, height }, ShadeOf(226));
+    render_.fillGradient({ solidTo, box.y, logicalW_ - solidTo, height },
+                         Palette::Background, true, 226, 76);
+    const int foot = height / 6;
+    render_.fillGradient({ 0, box.y + height - foot, logicalW_, foot },
+                         Palette::Background, false, 0, 90);
+
+    // Only where the hero is a header: as a background it sits behind the
+    // poster and the text.
+    const std::string logoId  = detailItem_.logoOwner();
+    const std::string logoTag = detailItem_.logo();
+    if (stacked && !logoTag.empty() && !logoId.empty()) {
+        const int logoW = logicalW_ / 3;
+        const int logoH = height / 3;
+        const std::string logoUrl = client_.imageUrl(logoId, logoTag,
+                                                     logoW, logoH, "Logo");
+        if (SDL_Texture* logo = art_->get(logoId, logoTag,
+                                          logoW, logoH, logoUrl)) {
+            int w = 0, h = 0;
+            SDL_QueryTexture(logo, nullptr, nullptr, &w, &h);
+            if (w > 0 && h > 0) {
+                double scale = (double)logoW / (double)w;
+                const double byHeight = (double)logoH / (double)h;
+                if (byHeight < scale) scale = byHeight;
+                const int drawW = (int)(w * scale);
+                const int drawH = (int)(h * scale);
+                const SDL_Rect at = { (logicalW_ - drawW) / 2,
+                                      box.y + (height - drawH) / 2 - height / 10,
+                                      drawW, drawH };
+                SDL_RenderCopy(sdl_, logo, nullptr, &at);
+            }
+        }
+    }
+    return height;
+}
+
+static std::string EndsAtText(int runtimeSeconds)
+{
+    if (runtimeSeconds <= 0) return "";
+    std::time_t at = std::time(nullptr) + runtimeSeconds;
+    std::tm local;
+#if defined(_WIN32) || defined(_XBOX)
+    std::tm* got = std::localtime(&at);
+    if (!got) return "";
+    local = *got;
+#else
+    if (!localtime_r(&at, &local)) return "";
+#endif
+    char buf[32];
+    if (std::strftime(buf, sizeof(buf), "Ends at %I:%M %p", &local) == 0) return "";
+    // Strip the leading zero a 12 hour clock puts on single digit hours.
+    std::string out(buf);
+    const std::string lead = "Ends at 0";
+    if (out.rfind(lead, 0) == 0) out.erase(8, 1);
+    return out;
+}
+
 void App::drawDetail()
 {
-    const int margin = 60;
-
-    // Episodes have 16:9 stills, films have 2:3 posters. Framing a still in
-    // a poster box crops it to nothing recognizable.
+    // Stills are 16:9, posters 2:3. A still in a poster box is cropped to
+    // nothing recognizable.
     const bool episode = (detailItem_.type == "Episode") ||
                          !detailItem_.seriesName.empty();
-    const int posterW = episode ? 440 : 300;
-    const int posterH = episode ? (posterW * 9) / 16 : 450;
 
-    const SDL_Rect poster = { margin, kTopBarHeight + 40, posterW, posterH };
+    // Stacked where a column would be narrower than 380: at 250 the title
+    // clips mid word.
+    int margin  = 60;
+    int posterW = episode ? 440 : 300;
+    const int kColumnMin = 380;
+    const bool stacked =
+        (logicalW_ - margin * 2 - posterW - 48) < kColumnMin;
+    if (stacked) {
+        margin  = 40;
+        const int room = logicalW_ - margin * 2;
+        posterW = episode ? room : (logicalW_ * 2) / 5;
+        if (posterW > (episode ? 440 : 300)) posterW = episode ? 440 : 300;
+        if (posterW > room) posterW = room;
+    }
+    const int posterH = episode ? (posterW * 9) / 16 : (posterW * 3) / 2;
+
+    const int heroH = drawDetailHero(stacked);
+
+    // The backdrop stays put; everything else rides the scroll.
+    const SDL_Rect bodyClip = { 0, kTopBarHeight, logicalW_,
+                                logicalH_ - kTopBarHeight - kHintBarHeight };
+    render_.pushClip(bodyClip);
+    clipZones(&bodyClip);
+    const int scrolled = (int)(detailScrollPx_ + 0.5f);
+
+    int posterY = kTopBarHeight + ((stacked && heroH > 0) ? heroH - posterH / 2
+                                                          : 24);
+    if (posterY < kTopBarHeight + 16) posterY = kTopBarHeight + 16;
+    posterY -= scrolled;
+
+    const int posterX = stacked ? (logicalW_ - posterW) / 2 : margin;
+    const SDL_Rect poster = { posterX, posterY, posterW, posterH };
     render_.fillRoundedRect(poster, 8, Palette::Panel);
 
     SDL_Texture* tex = art_->get(detailItem_.id, detailItem_.primaryTag,
@@ -4782,19 +10105,31 @@ void App::drawDetail()
 
     // How far in, under the poster, where it does not compete with the title.
     if (detailItem_.partiallyWatched()) {
-        const SDL_Rect track = { margin, poster.y + posterH + 14, posterW, 6 };
+        const SDL_Rect track = { poster.x, poster.y + posterH + 14, posterW, 6 };
         render_.fillRoundedRect(track, 3, Palette::PanelHi);
         SDL_Rect filled = track;
         filled.w = (int)(posterW * std::min(1.0, detailItem_.playedFraction));
         if (filled.w > 0) render_.fillRoundedRect(filled, 3, Palette::Accent);
     }
 
-    const int textX = margin + posterW + 48;
+    const int textX = stacked ? margin : margin + posterW + 48;
     const int textW = logicalW_ - textX - margin;
-    int y = kTopBarHeight + 40;
+    int y = stacked
+          ? poster.y + posterH + (detailItem_.partiallyWatched() ? 40 : 26)
+          : kTopBarHeight + 40 - scrolled;
 
-    // Episodes lead with the series, since the episode title alone rarely
-    // says what you are looking at.
+    // A way off the page that does not need a keyboard.
+    if (hasPointer()) {
+        const int side = SchemeIsTouch(inputScheme_) ? 64 : 50;
+        const SDL_Rect back = { logicalW_ - margin - side,
+                                kTopBarHeight + 20, side, side };
+        noteZone(back, Action::Back);
+        render_.fillRoundedRect(back, side / 2,
+                                isPressed(back) ? Palette::PanelHi
+                                                : Palette::Panel);
+        drawCross(back, isPressed(back) ? Palette::Text : Palette::TextDim);
+    }
+
     if (!detailItem_.seriesName.empty()) {
         render_.drawTextClipped(detailItem_.seriesName, textX, y, textW,
                                 FontSize::Body, Palette::AccentWarm);
@@ -4805,38 +10140,7 @@ void App::drawDetail()
                                  FontSize::Huge, Palette::Text, 2);
     y += 10;
 
-    // One line of facts, joined only where there is something to join.
-    std::string meta;
-    auto append = [&meta](const std::string& piece) {
-        if (piece.empty()) return;
-        if (!meta.empty()) meta += "   -   ";
-        meta += piece;
-    };
-    if (detailItem_.parentIndex > 0 && detailItem_.indexNumber > 0) {
-        char code[16];
-        std::snprintf(code, sizeof(code), "S%02dE%02d",
-                      detailItem_.parentIndex, detailItem_.indexNumber);
-        append(code);
-    }
-    append(YearText(detailItem_.productionYear));
-    append(RuntimeText(detailItem_.runtimeSeconds()));
-    append(detailItem_.officialRating);
-    if (detailItem_.communityRating > 0.0) {
-        char rating[16];
-        const std::string ratingText = bj::ToString(detailItem_.communityRating, 1);
-        std::snprintf(rating, sizeof(rating), "%s", ratingText.c_str());
-        append(rating);
-    }
-    if (!meta.empty()) {
-        render_.drawText(meta, textX, y, FontSize::Body, Palette::AccentWarm);
-        y += 38;
-    }
-
-    if (!detailItem_.genres.empty()) {
-        render_.drawTextClipped(detailItem_.genres, textX, y, textW,
-                                FontSize::Small, Palette::TextDim);
-        y += 32;
-    }
+    y += drawFactRow(textX, y, textW) + 14;
 
     if (detailItem_.source == MediaSource::Seerr) {
         const char* status = RequestStatusLabel(detailItem_.requestStatus);
@@ -4858,51 +10162,557 @@ void App::drawDetail()
         }
         render_.drawText(resume, textX, y, FontSize::Body, Palette::Accent);
         y += 38;
-    } else if (detailItem_.played) {
-        render_.drawText(detailItem_.source == MediaSource::Seerr
-                             ? "Already in your library" : "Watched",
-                         textX, y, FontSize::Body, Palette::TextDim);
-        y += 38;
     }
 
-    y += 6;
-    if (!detailItem_.overview.empty()) {
-        y += render_.drawTextWrapped(detailItem_.overview, textX, y, textW,
-                                     FontSize::Body, Palette::TextDim, 6);
-        y += 16;
+#if BJ_HAS_SERVICES
+    // Above the actions on purpose: where it is streaming now is the
+    // honest answer, and the request is the fallback under it.
+    {
+        const int used = drawWhereToWatch(textX, y, textW);
+        if (used > 0) y += used + 10;
+    }
+#endif
+    y += drawDetailActions(textX, y, textW) + 22;
+
+    if (!detailItem_.tagline.empty()) {
+        y += render_.drawTextWrapped(detailItem_.tagline, textX, y, textW,
+                                     FontSize::Body, Palette::Text, 2);
+        y += 12;
     }
 
-    // Directors and the first few names on the bill, which is what a detail
-    // screen is usually consulted for once the description has been read.
-    std::string directors, cast;
+    // Measured first, so the blurb can be given whatever is left.
+    std::string directors, writers, cast;
     int castCount = 0;
     for (const JfPerson& person : detailItem_.people) {
         if (person.type == "Director") {
             if (!directors.empty()) directors += ", ";
             directors += person.name;
+        } else if (person.type == "Writer") {
+            if (!writers.empty()) writers += ", ";
+            writers += person.name;
         } else if (person.type == "Actor" && castCount < 6) {
             if (!cast.empty()) cast += ", ";
             cast += person.name;
             ++castCount;
         }
     }
-    auto line = [&](const char* label, const std::string& value) {
-        if (value.empty()) return;
-        render_.drawText(label, textX, y, FontSize::Small, Palette::TextDim);
-        render_.drawTextClipped(value, textX + 100, y, textW - 100,
-                                FontSize::Small, Palette::Text);
-        y += 28;
-    };
-    line("Director", directors);
-    line("Cast", cast);
-    line("Studio", detailItem_.studios);
+
+    struct Row { const char* label; std::string value; };
+    Row rows[6];
+    int rowCount = 0;
+    if (!directors.empty())          rows[rowCount++] = { "Director", directors };
+    if (!writers.empty())            rows[rowCount++] = { "Writers",  writers };
+    if (!cast.empty())               rows[rowCount++] = { "Cast",     cast };
+    if (!detailItem_.studios.empty())rows[rowCount++] = { "Studios",  detailItem_.studios };
+    if (!detailItem_.genres.empty()) rows[rowCount++] = { "Genres",   detailItem_.genres };
     if (!detailItem_.chapters.empty()) {
-        line("Chapters", bj::ToString((int)detailItem_.chapters.size()));
+        rows[rowCount++] = { "Chapters",
+                             bj::ToString((int)detailItem_.chapters.size()) };
     }
 
-    if (detailItem_.isFavorite) {
-        render_.drawText("Favorite", textX, y, FontSize::Small, Palette::AccentWarm);
+    std::string links;
+    for (const JfLink& link : detailItem_.links) {
+        if (!links.empty()) links += ", ";
+        links += link.name;
     }
+
+    if (!detailItem_.overview.empty()) {
+        y += render_.drawTextWrapped(detailItem_.overview, textX, y, textW,
+                                     FontSize::Body, Palette::TextDim, 24);
+        y += 14;
+    }
+
+    // Named, not linked: most of these machines have no browser.
+    if (!links.empty()) {
+        render_.drawTextClipped("Listed on   " + links, textX, y, textW,
+                                FontSize::Small, Palette::TextDim);
+        y += 30;
+    }
+
+    for (int i = 0; i < rowCount; ++i) {
+        render_.drawText(rows[i].label, textX, y, FontSize::Small,
+                         Palette::TextDim);
+        render_.drawTextClipped(rows[i].value, textX + 110, y, textW - 110,
+                                FontSize::Small, Palette::Text);
+        y += 28;
+    }
+
+    const int posterBottom = poster.y + posterH + 20;
+    if (y < posterBottom) y = posterBottom;
+    y += 18;
+
+    y = drawCastShelf(y);
+    y = drawSimilarShelf(y);
+
+    render_.popClip();
+    clipZones(nullptr);
+
+    // Measured as it drew, which is what the scroll is clamped against.
+    detailHeight_ = y + scrolled - kTopBarHeight;
+    clampDetailScroll();
+}
+
+int App::drawFactRow(int x, int y, int width)
+{
+    struct Fact {
+        const char* icon = nullptr;
+        Color       tint = Palette::TextDim;
+        std::string text;
+        bool        chip = false;
+    };
+    Fact facts[8];
+    int count = 0;
+
+    auto plain = [&](const std::string& text) {
+        if (!text.empty() && count < 8) {
+            facts[count].icon = nullptr;
+            facts[count].tint = Palette::TextDim;
+            facts[count].text = text;
+            facts[count].chip = false;
+            ++count;
+        }
+    };
+
+    if (detailItem_.parentIndex > 0 && detailItem_.indexNumber > 0) {
+        char code[16];
+        std::snprintf(code, sizeof(code), "S%02dE%02d",
+                      detailItem_.parentIndex, detailItem_.indexNumber);
+        plain(code);
+    }
+
+    // A series ran between two years; everything else happened in one.
+    std::string years = YearText(detailItem_.productionYear);
+    if (detailItem_.type == "Series" && !years.empty()) {
+        const std::string ended = detailItem_.endDate.size() >= 4
+                                ? detailItem_.endDate.substr(0, 4) : "";
+        if (!ended.empty() && ended != years) years += " - " + ended;
+        else if (detailItem_.status == "Continuing") years += " -";
+    }
+    plain(years);
+    plain(RuntimeText(detailItem_.runtimeSeconds()));
+
+    if (!detailItem_.officialRating.empty() && count < 8) {
+        facts[count].icon = nullptr;
+        facts[count].tint = Palette::TextDim;
+        facts[count].text = detailItem_.officialRating;
+        facts[count].chip = true;
+        ++count;
+    }
+    if (detailItem_.communityRating > 0.0 && count < 8) {
+        facts[count].icon = Icon::Star;
+        facts[count].tint = Palette::Rating;
+        facts[count].text = bj::ToString(detailItem_.communityRating, 1);
+        facts[count].chip = false;
+        ++count;
+    }
+    if (detailItem_.criticRating > 0.0 && count < 8) {
+        facts[count].icon = nullptr;   // the tomato is a picture, drawn below
+        facts[count].tint = Palette::Danger;
+        facts[count].text = bj::ToString((int)(detailItem_.criticRating + 0.5));
+        facts[count].chip = false;
+        ++count;
+    }
+    if (detailItem_.source != MediaSource::Seerr && !detailItem_.played) {
+        plain(EndsAtText(detailItem_.runtimeSeconds()));
+    }
+    if (count == 0) return 0;
+
+    const int line   = render_.lineHeight(FontSize::Body);
+    const int height = line + 8;
+    const int gap    = 18;
+    int cursor = x;
+    int top    = y;
+    int used   = height;
+
+    for (int i = 0; i < count; ++i) {
+        const int textW = render_.textWidth(facts[i].text, FontSize::Small);
+        const int iconW = facts[i].icon ? (line + 4) : 0;
+        const int boxW  = textW + iconW + (facts[i].chip ? 18 : 0);
+
+        if (cursor > x && cursor + boxW > x + width) {
+            cursor = x;
+            top   += height + 4;
+            used  += height + 4;
+        }
+
+        if (facts[i].icon) {
+            const SDL_Rect box = { cursor, top, line + 4, height };
+            render_.drawUiIcon(facts[i].icon, box, facts[i].tint);
+        }
+        if (facts[i].chip) {
+            const SDL_Rect chip = { cursor, top, boxW, height };
+            render_.strokeRect(chip, Palette::PanelHi, 2);
+            render_.drawText(facts[i].text, cursor + 9, top + 4,
+                             FontSize::Small, Palette::TextDim);
+        } else {
+            render_.drawText(facts[i].text, cursor + iconW, top + 4,
+                             FontSize::Small, facts[i].tint);
+        }
+        cursor += boxW + gap;
+    }
+    return used;
+}
+
+
+#if BJ_HAS_SERVICES
+// One rule: a button that promises watching needs the offer to be included
+// with a subscription AND the service to be one this profile pays for.
+// Anything failing either half is a different tier.
+int App::drawWhereToWatch(int x, int y, int width)
+{
+    const Profile& profile = Profiles::Current();
+
+    // Owning it answers the question.
+    if (detailItem_.source != MediaSource::Seerr) return 0;
+
+    // Nothing set up that could say where it is, so the block says what
+    // it needs rather than leaving a hole.
+    const bool canAsk = !profile.tmdbKey.empty() || seerr_.configured();
+    if (!canAsk || profile.region.empty()) {
+        const int top = y;
+        const char* line =
+            canAsk ? "Where this is streaming depends on where you are. Pick "
+                     "a region in your profile."
+                   : "A free TMDB key adds where this is streaming, and what "
+                     "it costs. It lives in your profile and takes a minute.";
+        y += render_.drawTextWrapped(line, x, y, width, FontSize::Small,
+                                     Palette::TextDim, 3);
+        y += 10;
+
+        const int chipW = 190;
+        const SDL_Rect chip = { x, y, chipW, 46 };
+        if (hasPointer()) noteZone(chip, HitZone::Kind::Account, 0);
+        render_.fillRoundedRect(chip, 10, isPressed(chip) ? Palette::PanelHi
+                                                          : Palette::Panel);
+        render_.strokeRect(chip, Palette::PanelHi, 2);
+        render_.drawText("Open your profile", chip.x + chip.w / 2,
+                         chip.y + 12, FontSize::Small, Palette::TextDim,
+                         Align::Center);
+        return (y + 46) - top;
+    }
+
+    if (!detailWatch_.asked) return 0;
+    std::vector<const WatchOffer*> now, paid, theirs;
+    for (size_t i = 0; i < detailWatch_.offers.size(); ++i) {
+        const WatchOffer& offer = detailWatch_.offers[i];
+        const bool included = (offer.tier == WatchTier::Flatrate);
+        const bool have     = profile.subscribesTo(offer.provider.id);
+
+        // Watchable now at no further cost. Whether that is a subscription
+        // or free to all matters to an accountant, not to a viewer.
+        if ((included && have) || offer.tier == WatchTier::Free ||
+            offer.tier == WatchTier::Ads) {
+            now.push_back(&offer);
+            continue;
+        }
+        if (offer.tier == WatchTier::Rent || offer.tier == WatchTier::Buy) {
+            // Rent and buy are usually the same storefronts.
+            bool already = false;
+            for (size_t k = 0; k < paid.size(); ++k) {
+                if (paid[k]->provider.id == offer.provider.id) {
+                    already = true;
+                    break;
+                }
+            }
+            if (!already) paid.push_back(&offer);
+            continue;
+        }
+        // Included with a subscription somebody else has.
+        theirs.push_back(&offer);
+    }
+    if (now.empty() && paid.empty() && theirs.empty()) return 0;
+
+    const int top = y;
+
+    struct Group { const char* heading; std::vector<const WatchOffer*>* offers; };
+    const Group groups[] = {
+        { "Watch now", &now  },
+        { "Buy from",  &paid },
+    };
+
+    for (int g = 0; g < 2; ++g) {
+        if (groups[g].offers->empty()) continue;
+        render_.drawText(groups[g].heading, x, y, FontSize::Small,
+                         Palette::Accent);
+        y += 28;
+
+        int cx = x;
+        for (size_t i = 0; i < groups[g].offers->size(); ++i) {
+            const WatchOffer& offer = *(*groups[g].offers)[i];
+            const int labelWidth =
+                render_.textWidth(offer.provider.name, FontSize::Small);
+            const int chipW = labelWidth + 74;
+            if (cx + chipW > x + width) { cx = x; y += 62; }
+
+            const SDL_Rect chip = { cx, y, chipW, 52 };
+            if (hasPointer()) {
+                // Which offer, not which group and position: the grouping
+                // is worked out here and where the press is handled, and
+                // two copies drift.
+                const int at = (int)(&offer - &detailWatch_.offers[0]);
+                noteZone(chip, HitZone::Kind::WatchOn, at);
+            }
+            render_.fillRoundedRect(chip, 10, (g == 0) ? Palette::Panel
+                                                       : Palette::Background);
+            render_.strokeRect(chip, (g == 0) ? Palette::Accent
+                                              : Palette::PanelHi, 2);
+
+            SDL_Texture* logo = nullptr;
+            if (!offer.provider.logoPath.empty()) {
+                logo = art_->get("service" + bj::ToString(offer.provider.id),
+                                 "logo", 40, 40,
+                                 "https://image.tmdb.org/t/p/w154" +
+                                     offer.provider.logoPath);
+            }
+            if (logo) drawIconFitted(logo, { chip.x + 8, chip.y + 6, 40, 40 });
+            render_.drawTextClipped(offer.provider.name, chip.x + 52,
+                                    chip.y + 16, labelWidth + 8,
+                                    FontSize::Small, Palette::Text);
+            cx += chipW + 10;
+        }
+        y += 68;
+    }
+
+    // One quiet line, not buttons nobody here can press. It is on the page
+    // to explain why the thing under it is a request.
+    if (!theirs.empty()) {
+        std::string names;
+        for (size_t i = 0; i < theirs.size() && i < 4; ++i) {
+            if (!names.empty()) names += (i + 1 == theirs.size()) ? " and "
+                                                                  : ", ";
+            names += theirs[i]->provider.name;
+        }
+        if (theirs.size() > 4) names += " and others";
+        y += render_.drawTextWrapped("Also on " + names +
+                                     ", which your profile does not list.",
+                                     x, y, width, FontSize::Small,
+                                     Palette::TextDim, 2);
+        y += 10;
+    }
+
+    // Their terms ask for the credit and the mark. It doubles as the way to
+    // the title's page on their site.
+    render_.drawText("Streaming data from JustWatch, through", x, y,
+                     FontSize::Small, Palette::TextDim);
+    y += 26;
+    if (iconTmdb_) {
+        // The long variant: the short one has a bar that reads as a stray
+        // blob at this size.
+        const SDL_Rect mark = { x, y, 200, 22 };
+        if (hasPointer() && !detailItem_.tmdbId.empty()) {
+            noteZone({ mark.x - 6, mark.y - 8, mark.w + 12, mark.h + 16 },
+                     HitZone::Kind::LookUp, 0);
+        }
+        drawIconFitted(iconTmdb_, mark, isPressed(mark) ? 160 : 255);
+        y += 30;
+    } else {
+        render_.drawText("TMDB", x, y, FontSize::Small, Palette::TextDim);
+        y += 26;
+    }
+    return y - top;
+}
+#endif
+
+int App::drawDetailActions(int x, int y, int width)
+{
+    struct Deed { const char* icon; const char* label; Action action;
+                  HitZone::Kind kind; bool primary; bool lit;
+                  // Drawn instead of `icon` when set.
+                  SDL_Texture* image; };
+    Deed deeds[6];
+    int count = 0;
+
+    if (detailItem_.source == MediaSource::Seerr) {
+        // Not a play button: this asks somebody to fetch it, and it comes
+        // after the ways to watch it now.
+        if (detailItem_.requestStatus == 0 && seerr_.configured()) {
+            deeds[count++] = { Icon::Add, "Request", Action::Accept,
+                               HitZone::Kind::Action, false, false,
+                               iconSeerr_ };
+        }
+    } else {
+        deeds[count++] = { Icon::Play,
+                           detailItem_.partiallyWatched() ? "Resume" : "Play",
+                           Action::Accept, HitZone::Kind::Action, true, false, nullptr };
+        if (detailItem_.partiallyWatched()) {
+            deeds[count++] = { Icon::Repeat, "Start over", Action::Refresh,
+                               HitZone::Kind::Action, false, false, nullptr };
+        }
+#if BJ_HAS_BROWSER
+        if (!detailItem_.trailerUrl.empty()) {
+            deeds[count++] = { Icon::Trailer, "Trailer", Action::None,
+                               HitZone::Kind::Trailer, false, false, nullptr };
+        }
+#endif
+        deeds[count++] = { Icon::Heart, "Favorite", Action::Options,
+                           HitZone::Kind::Action, false,
+                           detailItem_.isFavorite, nullptr };
+        deeds[count++] = { Icon::Check, "Watched", Action::Menu,
+                           HitZone::Kind::Action, false, detailItem_.played, nullptr };
+    }
+
+    if (count == 0) return 0;
+
+    const int side = SchemeIsTouch(inputScheme_) ? 72 : 56;
+    const int gap  = 14;
+    // A finger or a mouse: touch alone leaves a desktop page unclickable.
+    const bool pointer = hasPointer();
+    int cursor = x;
+    int top    = y;
+    int used   = side;
+
+    for (int i = 0; i < count; ++i) {
+        if (cursor > x && cursor + side > x + width) {
+            cursor = x;
+            top   += side + gap;
+            used  += side + gap;
+        }
+        const SDL_Rect box = { cursor, top, side, side };
+        if (pointer) {
+            if (deeds[i].kind == HitZone::Kind::Action) {
+                noteZone(box, deeds[i].action);
+            } else {
+                noteZone(box, deeds[i].kind, 0);
+            }
+        }
+
+        const bool down = isPressed(box);
+        if (deeds[i].primary) {
+            render_.fillRoundedRect(box, side / 2,
+                                    down ? Palette::Text : Palette::Accent);
+        } else if (down) {
+            render_.fillRoundedRect(box, side / 2, Palette::PanelHi);
+        }
+
+        Color ink = Palette::TextDim;
+        if (deeds[i].primary)   ink = down ? Palette::Accent : Palette::Background;
+        else if (down)          ink = Palette::Text;
+        else if (deeds[i].lit)  ink = Palette::Accent;
+
+        const SDL_Rect at = { box.x + side / 4, box.y + side / 4,
+                              side / 2, side / 2 };
+        if (deeds[i].image) {
+            // Its own colors and shape: a recolored or squared mark stops
+            // being the one people recognize.
+            if (!down) render_.fillRoundedRect(box, side / 2, Palette::Panel);
+            const SDL_Rect big = { box.x + side / 6, box.y + side / 6,
+                                   side - (side / 6) * 2,
+                                   side - (side / 6) * 2 };
+            drawIconFitted(deeds[i].image, big, down ? 160 : 255);
+        } else {
+            render_.drawUiIcon(deeds[i].icon, at, ink);
+        }
+        cursor += side + gap;
+    }
+    return used;
+}
+
+// Faces, because a list of names is a list and a row of faces is a cast.
+int App::drawCastShelf(int top)
+{
+    std::vector<const JfPerson*> people;
+    for (const JfPerson& person : detailItem_.people) {
+        if (person.primaryTag.empty() || person.id.empty()) continue;
+        people.push_back(&person);
+        if (people.size() >= 20) break;
+    }
+    if (people.empty()) return top;
+
+    const int margin = 40;
+    const int left   = margin;
+    const int width  = logicalW_ - margin * 2;
+    const int faceW  = 150;
+    const int faceH  = (faceW * 3) / 2;
+    const int gap    = 16;
+    const int stride = faceW + gap;
+    const int rowH   = faceH + 62;
+
+    render_.drawText("Cast and crew", left, top, FontSize::Body,
+                     Palette::TextDim);
+    const int tileTop = top + 32;
+
+    const SDL_Rect band = { left, tileTop, width, rowH - 32 };
+    const float span = (float)((int)people.size() * stride - gap);
+    Shelf& shelf = shelfFor(kShelfCast, band, span - (float)width);
+    const int slide = (int)(shelf.offset + 0.5f);
+
+    render_.pushClip(band);
+    for (size_t i = 0; i < people.size(); ++i) {
+        const SDL_Rect face = { left + (int)i * stride - slide, tileTop,
+                                faceW, faceH };
+        if (face.x + faceW < band.x) continue;
+        if (face.x > band.x + band.w) break;
+
+        render_.fillRoundedRect(face, 8, Palette::Panel);
+        // A face from outside the library brings its own address.
+        const std::string url =
+            people[i]->imageUrl.empty()
+                ? client_.imageUrl(people[i]->id, people[i]->primaryTag,
+                                   faceW, faceH)
+                : people[i]->imageUrl;
+        if (SDL_Texture* tex = art_->get(people[i]->id, people[i]->primaryTag,
+                                         faceW, faceH, url)) {
+            render_.drawTextureCover(tex, face);
+        }
+        render_.drawTextClipped(people[i]->name, face.x, face.y + faceH + 8,
+                                faceW, FontSize::Small, Palette::Text);
+        const std::string under = people[i]->role.empty() ? people[i]->type
+                                                          : people[i]->role;
+        if (!under.empty()) {
+            render_.drawTextClipped(under, face.x, face.y + faceH + 30, faceW,
+                                    FontSize::Small, Palette::TextDim);
+        }
+    }
+    render_.popClip();
+    return top + rowH + 16;
+}
+
+int App::drawSimilarShelf(int top)
+{
+    if (detailSimilar_.empty()) return top;
+
+    const int margin = 40;
+    const int left   = margin;
+    const int width  = logicalW_ - margin * 2;
+    const int tileW  = 170;
+    const int tileH  = (tileW * 3) / 2;
+    const int gap    = 16;
+    const int stride = tileW + gap;
+    const int rowH   = tileH + 60;
+
+    render_.drawText("More like this", left, top, FontSize::Body,
+                     Palette::TextDim);
+    const int tileTop = top + 32;
+
+    const SDL_Rect band = { left, tileTop, width, rowH - 32 };
+    const float span = (float)((int)detailSimilar_.size() * stride - gap);
+    Shelf& shelf = shelfFor(kShelfSimilar, band, span - (float)width);
+    const int slide = (int)(shelf.offset + 0.5f);
+
+    render_.pushClip(band);
+    for (size_t i = 0; i < detailSimilar_.size(); ++i) {
+        const SDL_Rect tile = { left + (int)i * stride - slide, tileTop,
+                                tileW, tileH };
+        if (tile.x + tileW < band.x) continue;
+        if (tile.x > band.x + band.w) break;
+
+        drawTile(detailSimilar_[i], tile, false);
+        noteZone({ tile.x, tile.y, tile.w, tile.h + 26 },
+                 HitZone::Kind::SimilarTile, (int)i);
+        render_.drawTextClipped(detailSimilar_[i].name, tile.x,
+                                tile.y + tileH + 8, tileW, FontSize::Small,
+                                Palette::TextDim);
+    }
+    render_.popClip();
+    return top + rowH + 16;
+}
+
+void App::clampDetailScroll()
+{
+    const int body = logicalH_ - kTopBarHeight - kHintBarHeight;
+    const float most = (float)(detailHeight_ > body ? detailHeight_ - body : 0);
+    if (detailScrollPx_ > most) detailScrollPx_ = most;
+    if (detailScrollPx_ < 0.0f) detailScrollPx_ = 0.0f;
 }
 
 namespace {
@@ -5056,8 +10866,7 @@ void App::drawSubtitles(const SDL_Rect& video, int bandTop)
     }
     if (found < 0) return;
 
-    // Lines are drawn bottom up so a two line cue grows upward from the
-    // same baseline a one line cue sits on.
+    // Bottom up, so a two line cue grows from a one line cue's baseline.
     std::vector<std::string> lines;
     const std::string& text = subtitleCues_[(size_t)found].text;
     size_t pos = 0;
@@ -5077,8 +10886,6 @@ void App::drawSubtitles(const SDL_Rect& video, int bandTop)
     const int cx = video.w > 0 ? video.x + video.w / 2 : logicalW_ / 2;
     for (size_t i = 0; i < lines.size(); ++i) {
         const int y = baseline + (int)i * lineHeight;
-        // Drawn once in black behind and offset, which reads on any picture
-        // without needing a box behind the text.
         render_.drawText(lines[i], cx + 2, y + 2, FontSize::Title,
                          Palette::Outline, Align::Center);
         render_.drawText(lines[i], cx, y, FontSize::Title,
@@ -5161,6 +10968,8 @@ void App::drawPlayerMenu()
     for (int i = first; i < count && i - first < visible; ++i) {
         const int y = listTop + (i - first) * rowHeight;
         const bool focused = (i == playerMenuRow_);
+        noteZone({ panelX + 10, y - 4, panelW - 20, rowHeight - 4 },
+                 HitZone::Kind::MenuRow, i);
         if (focused) {
             render_.fillRoundedRect({ panelX + 10, y - 4, panelW - 20, rowHeight - 4 },
                                     8, Palette::PanelHi);
@@ -5227,11 +11036,11 @@ void App::drawPlayer()
                                           seekTargetSeconds_ >= 0.0 ||
                                           Platform::NowMs() < controlsUntilMs_);
 
-    // Controls take a strip at the bottom and the picture shrinks above them
-    // rather than being drawn over. The Wii U draws video with the GPU
-    // directly, which leaves shaders and textures bound that SDL believes are
-    // still its own, so nothing may be drawn after it.
-    const int controlsHeight = showControls ? 140 : 0;
+    // The picture shrinks above the controls rather than being drawn over:
+    // the Wii U draws video with the GPU directly, leaving shaders and
+    // textures bound that SDL believes are still its own.
+    const int controlsHeight =
+        showControls ? (SchemeIsTouch(inputScheme_) ? 180 : 140) : 0;
 
     // The Wii U draws the picture last and with the GPU directly, so nothing
     // can be laid over it. Subtitles get a band of their own there instead.
@@ -5249,8 +11058,7 @@ void App::drawPlayer()
         render_.drawTextClipped(playingItem_.name, 40, top + 14,
                                 logicalW_ - 320, FontSize::Title, Palette::Text);
 
-        // While a seek is pending, show where it will land rather than where
-        // playback still is: the number the viewer is aiming at.
+        // Where the seek will land, not where playback still is.
         const double position = (seekTargetSeconds_ >= 0.0)
             ? seekTargetSeconds_
             : player_->startOffsetSeconds() + player_->positionSeconds();
@@ -5277,6 +11085,8 @@ void App::drawPlayer()
                          Palette::TextDim, Align::Right);
 
         const SDL_Rect track = { 40, top + 66, logicalW_ - 80, 6 };
+        // A 6 pixel bar is not a target, so the zone is the band around it.
+        noteZone({ track.x, track.y - 26, track.w, 58 }, HitZone::Kind::Seek, 0);
         render_.fillRoundedRect(track, 3, Palette::PanelHi);
         if (duration > 0.0) {
             const double fraction = std::min(1.0, std::max(0.0, position / duration));
@@ -5290,7 +11100,15 @@ void App::drawPlayer()
 
         const char* status = (seekTargetSeconds_ >= 0.0) ? "Seeking"
                            : player_->paused()           ? "Paused" : "";
-        if (status[0]) {
+
+        if (SchemeIsTouch(inputScheme_)) {
+            const ActionButton buttons[] = {
+                { player_->paused() ? "Play" : "Pause", Action::Accept,  true  },
+                { "Tracks",                             Action::Options, false },
+                { "Stop",                               Action::Back,    false },
+            };
+            drawActionRow(buttons, 3, 40, top + 84, logicalW_ - 80);
+        } else if (status[0]) {
             render_.drawText(status, 40, top + 84, FontSize::Small, Palette::Accent);
         }
 
@@ -5315,8 +11133,7 @@ void App::drawPlayer()
         return;
     }
 
-    // Letterbox inside whatever height is left. Sources are rarely exactly
-    // 16:9 once the studio's framing is accounted for.
+    // Letterboxed: sources are rarely exactly 16:9.
     const int frameW = haveVideoFrame_ ? currentVideoFrame_.width  : videoWidth_;
     const int frameH = haveVideoFrame_ ? currentVideoFrame_.height : videoHeight_;
 
@@ -5332,8 +11149,7 @@ void App::drawPlayer()
 
     SDL_Rect target{ 0, 0, 0, 0 };
     if (frameW > 0 && frameH > 0) {
-        // The server's aspect wins where it gave one, since a frame's own
-        // dimensions say nothing about non-square pixels.
+        // A frame's own dimensions say nothing about non-square pixels.
         const double reported = player_ ? player_->displayAspect() : 0.0;
         const double videoAspect = reported > 0.0
             ? reported : (double)frameW / (double)frameH;
@@ -5352,9 +11168,9 @@ void App::drawPlayer()
 #ifdef __WIIU__
     if (gx2Ready_ && haveVideoFrame_ && target.w > 0) {
         drawSubtitles(target, videoBottom);
+        drawSeekFlash();
         if (playerMenuOpen_) drawPlayerMenu();
-        // SDL queues its drawing; flush it so the interface is already on
-        // the frame before the GPU draws the picture over what remains.
+        // So the interface is on the frame before the GPU draws over it.
         SDL_RenderFlush(sdl_);
 
         const float left   = (float)target.x / logicalW_ * 2.0f - 1.0f;
@@ -5370,6 +11186,7 @@ void App::drawPlayer()
 
 #if !defined(__WIIU__)
     drawSubtitles(target, 0);
+    drawSeekFlash();
     if (playerMenuOpen_) drawPlayerMenu();
 #endif
 }

@@ -6,17 +6,21 @@
 
 #include <cstdarg>
 #include <cstdio>
+#include <cstring>
 #include <string>
 
-// stderr goes nowhere on either Xbox.
+// stderr goes nowhere on either Xbox, or on Android.
 #if defined(_XBOX)
   #include <xtl.h>
+#elif defined(__ANDROID__)
+  #include <android/log.h>
 #endif
 
 namespace {
 
 std::string g_path;
 bj::Mutex  g_mutex;
+bool       g_verbose = false;
 
 }  // namespace
 
@@ -41,6 +45,37 @@ void Shutdown()
     g_path.clear();
 }
 
+void SetVerbose(bool on)
+{
+    if (g_verbose == on) return;
+    g_verbose = on;
+    Write("[log] verbose %s", on ? "on" : "off");
+}
+
+bool Verbose() { return g_verbose; }
+
+std::string Redact(const std::string& url)
+{
+    static const char* kSecrets[] = { "ApiKey=", "api_key=", "Token=",
+                                      "X-Emby-Token=",
+                                      "secret=", "password=" };
+    std::string out = url;
+    for (const char* name : kSecrets) {
+        size_t at = 0;
+        while ((at = out.find(name, at)) != std::string::npos) {
+            const size_t from = at + std::strlen(name);
+            size_t to = from;
+            while (to < out.size() && out[to] != '&' && out[to] != '"' &&
+                   out[to] != ' ') {
+                ++to;
+            }
+            out.replace(from, to - from, "...");
+            at = from + 3;
+        }
+    }
+    return out;
+}
+
 void Write(const char* fmt, ...)
 {
     char buffer[512];
@@ -51,7 +86,9 @@ void Write(const char* fmt, ...)
     va_end(args);
 
     bj::ScopedLock lock(g_mutex);
-#if defined(_XBOX)
+#if defined(__ANDROID__)
+    __android_log_write(ANDROID_LOG_INFO, kAppShortName, buffer);
+#elif defined(_XBOX)
     {
         char line[544];
         std::snprintf(line, sizeof(line), "%s\r\n", buffer);

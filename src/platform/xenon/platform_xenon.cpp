@@ -2,12 +2,12 @@
 
 // platform_xenon.cpp: Xbox 360 host services.
 //
-// None of this has run on a console yet. Every path and API choice here is
-// from the XDK headers rather than from a machine, and the places that need
-// checking against real hardware say so.
+// Every path and API choice here is from the XDK headers rather than from a
+// machine. The places that need checking against hardware say so.
 
 #include "core/log.h"
 #include "core/platform.h"
+#include "core/thread.h"
 
 #include <xtl.h>
 #include <winsockx.h>
@@ -18,11 +18,8 @@
 
 namespace {
 
-// The 360 addresses storage by device. "game:" is the directory the XEX was
-// launched from.
-//
-// No trailing separator: callers append "/something" and NativePath converts
-// to backslashes.
+// The 360 addresses storage by device; "game:" is where the XEX launched
+// from. No trailing separator: callers append "/something".
 const char* kAssetRoot = "game:";
 
 // Beside the executable, not on "cache:". That device need not be mounted on
@@ -35,13 +32,16 @@ std::string g_dataDir;
 std::string g_assetDir;
 bool        g_ready = false;
 bool        g_network = false;
+// The stack started but the interface never took an address, which is what
+// turns every connection into a silent timeout.
+bool        g_addressless = false;
+constexpr int kAddressWaitMs = 8000;
+constexpr int kAddressPollMs = 250;
 bool        g_wireless = false;
 
-// The stack has to start before any socket call, and it comes up on Xbox
-// Live's secure addressing unless told otherwise. Without BYPASS_SECURITY a
-// socket to an ordinary LAN server does not connect.
-//
-// Here rather than in Http::Init because discovery opens its own UDP socket.
+// Before any socket call, and with BYPASS_SECURITY: the stack comes up on
+// Xbox Live's secure addressing otherwise and will not reach a LAN server.
+// Here rather than Http::Init because discovery opens its own socket.
 void StartNetwork()
 {
     if (g_network) return;
@@ -78,6 +78,33 @@ void StartNetwork()
          (link & XNET_ETHERNET_LINK_ACTIVE)   ? " active"   : " DOWN",
          (link & XNET_ETHERNET_LINK_WIRELESS) ? " wireless" : "",
          (link & XNET_ETHERNET_LINK_100MBPS)  ? " 100Mbps"  : "");
+
+    // The title's interface answers PENDING until it has associated and taken
+    // an address. Connecting before then does not fail: it hangs until the
+    // caller's own timeout, with nothing in SO_ERROR to say why. Wireless on
+    // a weak signal is where this bites, so wait for it here rather than
+    // letting every address on the Servers screen time out in turn.
+    XNADDR address;
+    for (int waited = 0; waited < kAddressWaitMs; waited += kAddressPollMs) {
+        std::memset(&address, 0, sizeof(address));
+        const DWORD status = XNetGetTitleXnAddr(&address);
+        if (status != XNET_GET_XNADDR_PENDING) {
+            if (status == XNET_GET_XNADDR_NONE || address.ina.s_addr == 0) {
+                LOGF("[net] the console has no address after %dms (status 0x%08x)",
+                     waited, (unsigned)status);
+                g_addressless = true;
+            } else {
+                const uint32_t ip = ntohl(address.ina.s_addr);
+                LOGF("[net] address %u.%u.%u.%u after %dms",
+                     (ip >> 24) & 0xFF, (ip >> 16) & 0xFF,
+                     (ip >> 8) & 0xFF, ip & 0xFF, waited);
+            }
+            return;
+        }
+        bj::SleepMs(kAddressPollMs);
+    }
+    LOGF("[net] no address after %dms; the interface never came up", kAddressWaitMs);
+    g_addressless = true;
 }
 
 }  // namespace
@@ -172,6 +199,17 @@ uint64_t NowMs()
     return (uint64_t)GetTickCount();
 }
 
+const char* NetworkFault()
+{
+    Init();
+    if (!g_network) return "The console could not start its network.";
+    if (g_addressless) {
+        return "The console has no network address. Check the network test "
+               "in System Settings, then start this again.";
+    }
+    return "";
+}
+
 uint32_t LocalIPv4()
 {
     // XNetGetTitleXnAddr answers PENDING while the interface comes up, so
@@ -196,6 +234,17 @@ uint32_t LinkBitrateCeiling()
     Init();
     return g_wireless ? 3000000u : 0u;
 }
+
+void SetOrientation(Orientation) {}   // one screen, fixed
+
+// Nothing outside the app to tell, and nowhere for it to keep playing.
+void NowPlaying(const std::string&, const std::string&, const std::string&,
+                double, const std::string&) {}
+void PlaybackState(bool, double) {}
+void PlaybackStopped() {}
+Transport TakeTransport() { return Transport::None; }
+double TakeSeekRequest() { return -1.0; }
+void SetImmersive(bool) {}   // already the whole screen
 
 void LogVideoCapabilities()
 {

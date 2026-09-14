@@ -47,7 +47,11 @@ std::string JsonValue::asString(const char* fallback) const
 
 int JsonValue::asInt(int fallback) const
 {
-    if (node_ && cJSON_IsNumber(node_)) return (int)node_->valuedouble;
+    if (!node_) return fallback;
+    if (cJSON_IsNumber(node_)) return (int)node_->valuedouble;
+    // A server that answers a flag with true rather than 1 means the same
+    // thing, and reading it as the fallback has been wrong twice.
+    if (cJSON_IsBool(node_))   return cJSON_IsTrue(node_) ? 1 : 0;
     return fallback;
 }
 

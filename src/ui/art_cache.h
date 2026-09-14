@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-// Poster artwork, from server to texture. The main thread asks, a pool thread
-// downloads under DataDir()/art, and the main thread decodes and uploads a few
-// per frame. The disk copy survives a relaunch.
+// Poster artwork, from server to texture. A pool thread downloads under
+// DataDir()/art; the main thread decodes and uploads a few per frame.
 
 #pragma once
 
@@ -25,10 +24,12 @@ public:
     ArtCache(SDL_Renderer* renderer, JellyfinClient& client, WorkerPool& pool);
     ~ArtCache();
 
-    // Returns the texture if it is ready, otherwise null and starts fetching.
-    // Safe to call every frame for every visible tile.
-    // absoluteUrl overrides the Jellyfin URL the client would build, for
-    // items whose artwork lives somewhere else entirely.
+    // Tiles are layout units, so ask for the pixels they really cover.
+    void setPixelScale(float scale) { pixelScale_ = scale < 1.0f ? 1.0f : scale; }
+
+    // The texture if ready, otherwise null and starts fetching. Safe to call
+    // every frame. `absoluteUrl` overrides the Jellyfin URL, for artwork
+    // that lives elsewhere.
     SDL_Texture* get(const std::string& itemId,
                      const std::string& primaryTag,
                      int targetWidth,
@@ -41,14 +42,19 @@ public:
 
     void clear();
 
+    // Where a picture already fetched is sitting, so something outside the
+    // renderer can use it. Empty when it has not been fetched yet.
+    std::string cachedFile(const std::string& itemId,
+                           const std::string& primaryTag,
+                           int targetWidth, int targetHeight) const;
+
     // Diagnostics for the on-screen debug overlay.
     size_t textureCount() const { return textures_.size(); }
     size_t inFlightCount();
 
 private:
-    // `variant` is whatever identifies this particular image: Jellyfin's
-    // image tag, or the full URL when the artwork lives elsewhere. Included
-    // so replaced artwork gets a new file rather than the old one forever.
+    // Jellyfin's image tag, or the full URL. In the key so replaced artwork
+    // gets a new file.
     static std::string cacheKey(const std::string& itemId,
                                 const std::string& variant,
                                 int targetWidth, int targetHeight);
@@ -56,11 +62,11 @@ private:
 
     SDL_Renderer*   renderer_;
     JellyfinClient& client_;
+    float pixelScale_ = 1.0f;
     WorkerPool&     pool_;
 
-    // Textures are bounded: a paged grid would otherwise hold every poster
-    // it has ever shown, and one of those is megabytes on a console. `used`
-    // is a counter, so the least recently asked for goes first.
+    // Bounded, or a paged grid holds every poster it has shown. `used` is a
+    // counter, so the least recently asked for goes first.
     struct Held {
         SDL_Texture* texture = nullptr;
         uint64_t     used    = 0;

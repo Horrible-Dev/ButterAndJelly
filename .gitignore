@@ -1,30 +1,35 @@
 .DS_Store
 
-# Build output
 build/
+build-wiiu/
+build-android/
+bin/
 dist/
-default.xex
+data/
+notes/
+.oxdklink/
+.build-target
+.cache/
+
 *.o
 *.a
+*.d
 *.elf
 *.rpx
 *.wuhb
 *.xex
-.oxdklink/
+default.xex
 
-# Local settings and caches
-data/
-
-# Build output
-bin/
-build-wiiu/
-
-# Local server configuration. seerr.txt holds an API key.
 server.txt
 seerr.txt
 session.json
 sessions_*.json
 
-# Object files and their dependency lists sit beside the sources.
-*.d
-.build-target
+android/local.properties
+android/keystore.properties
+android/.gradle/
+android/build/
+android/app/build/
+android/app/.cxx/
+*.jks
+*.keystore

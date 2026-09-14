@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 // H.264 on both Xboxes, in software, through libavcodec 54. Neither XDK has
-// a decoder for it.
-//
-// Separate from the desktop decoder rather than shared behind version guards:
-// this API predates avcodec_send_packet and has almost nothing in common.
+// a decoder for it. Kept apart from the desktop decoder: this API predates
+// avcodec_send_packet and shares almost nothing with it.
 
 #include "core/video_decoder.h"
+
+#include "core/ts_demux.h"
 
 #include "core/log.h"
 
@@ -59,8 +59,18 @@ class Ffmpeg1Decoder final : public VideoDecoder {
 public:
     ~Ffmpeg1Decoder() override { close(); }
 
-    bool open(int maxWidth, int maxHeight, std::string& error) override
+    bool open(int streamType, int maxWidth, int maxHeight,
+              std::string& error) override
     {
+        // These consoles ask the server for H.264 and get it. MPEG-4 Part 2
+        // is here because the demuxer accepts it and this libavcodec decodes
+        // it; anything else means the server ignored the profile.
+        AVCodecID wanted = AV_CODEC_ID_H264;
+        if (streamType == kStreamTypeMpeg4Part2) wanted = AV_CODEC_ID_MPEG4;
+        else if (streamType != kStreamTypeH264 && streamType != 0) {
+            error = "The server sent a codec this console cannot decode";
+            return false;
+        }
         (void)maxWidth;
         (void)maxHeight;
 
@@ -70,18 +80,16 @@ public:
         avcodec_register_all();
 
         // Not const in this version.
-        AVCodec* codec = avcodec_find_decoder(AV_CODEC_ID_H264);
-        if (!codec) { error = "libavcodec has no H.264 decoder"; return false; }
+        AVCodec* codec = avcodec_find_decoder(wanted);
+        if (!codec) { error = "libavcodec has no decoder for this codec"; return false; }
 
         context_ = avcodec_alloc_context3(codec);
         if (!context_) { error = "could not allocate a decoder context"; return false; }
 
 #if defined(_XENON)
-        // One thread per hardware thread of cores 1 and 2, which is where
-        // OXDK's pinning puts them. Core 0 is left to the main thread.
-        //
-        // Frame threading rather than slice: it scales, and the latency it
-        // adds does not matter behind a frame queue.
+        // One per hardware thread of cores 1 and 2, where OXDK pins them.
+        // Frame threading rather than slice: it scales, and its latency does
+        // not matter behind a frame queue.
         context_->thread_count = 4;
         context_->thread_type  = FF_THREAD_FRAME;
 #else
@@ -182,11 +190,9 @@ private:
         onFrame(view);
     }
 
-    // libavcodec gives planar YUV420, and that is what goes downstream: SDL
-    // uploads the three planes as three textures and the GPU does the color
-    // conversion, so keeping them apart means chroma is never touched between
-    // the decoder and the screen. The Wii U interleaves to NV12 instead
-    // because its hardware decoder produces that natively.
+    // Planar YUV420 goes downstream untouched: SDL uploads three planes and
+    // the GPU converts. The Wii U interleaves to NV12 because its hardware
+    // decoder produces that natively.
     static bool toNv12(const AVFrame& src, Nv12Frame& out)
     {
         if (src.width <= 0 || src.height <= 0) return false;

@@ -5,6 +5,7 @@
 #include "core/audio_decoder.h"
 
 #include "core/log.h"
+#include "core/ts_demux.h"
 
 #if BJ_AUDIO_MPG123
 
@@ -36,8 +37,15 @@ Mp3Decoder::~Mp3Decoder()
 
 bool Mp3Decoder::open(int streamType, std::string& error)
 {
-    streamType_ = streamType;   // only one thing to decode here
     close();
+    // Anything but layer III is a codec this build has no decoder for, and
+    // saying so beats decoding silence.
+    if (streamType != 0 && streamType != kStreamTypeMpeg1Audio &&
+        streamType != kStreamTypeMpeg2Audio) {
+        error = "This build only decodes MP3 audio";
+        return false;
+    }
+    streamType_ = streamType;
 
     if (!EnsureLibraryInitialized()) { error = "Could not start the audio decoder"; return false; }
 

@@ -1,11 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-// http.h: minimal HTTP client surface used by the Jellyfin layer.
+// http.h: the HTTP surface the Jellyfin layer uses.
 //
-// One libcurl-backed implementation serves both targets: desktop links the
-// system libcurl, the Wii U links devkitPro's wiiu-curl. Everything platform
-// specific (bringing the console's network stack up, CA bundle location)
-// lives behind Http::Init.
+// Everything platform specific, bringing a console's network stack up and
+// finding the CA bundle, lives behind Http::Init.
 
 #pragma once
 
@@ -26,6 +24,10 @@ struct HttpResponse {
     std::string body;
     std::string error;    // transport-level failure, empty on success
 
+    // Where the request actually ended up, once redirects were followed.
+    // Empty where the backend cannot say, which is both Xboxes.
+    std::string effectiveUrl;
+
     // What the server said it would send, or -1 if it did not say.
     long long   contentLength = -1;
 
@@ -45,6 +47,11 @@ struct HttpResponse {
 // downloads promptly instead of waiting for the server to finish).
 using HttpSink = std::function<bool(const uint8_t* data, size_t len)>;
 
+// Told how long the body will be as soon as the server says so, rather than
+// when the transfer ends. A stream that runs for the length of a song only
+// learns its own size at the finish, which is too late to be useful.
+using HttpLengthFn = std::function<void(long long)>;
+
 namespace Http {
 
 // Brings up the platform network stack and shared curl state. Safe to call
@@ -52,9 +59,8 @@ namespace Http {
 bool Init();
 void Shutdown();
 
-// Aborts every transfer now in flight and makes new ones fail immediately.
-// The console gives an app only a moment to release the foreground when the
-// user presses HOME, which is not long enough to wait out a slow download.
+// Aborts everything in flight and fails new calls. A console gives an app
+// only a moment to release the foreground.
 void RequestAbort();
 bool AbortRequested();
 
@@ -78,7 +84,8 @@ bool GetToFile(const std::string& url,
 // Streams a response through the sink without buffering the whole body.
 HttpResponse GetStreaming(const std::string& url,
                           const HttpSink& sink,
-                          const HttpHeaders& headers = {});
+                          const HttpHeaders& headers = {},
+                          const HttpLengthFn& onLength = nullptr);
 
 // Percent-encodes a value for use in a query string.
 std::string UrlEncode(const std::string& in);

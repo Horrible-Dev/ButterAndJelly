@@ -8,7 +8,7 @@
 #include "core/log.h"
 #include "core/ts_demux.h"
 
-#if BJ_AUDIO_AAC
+#if BJ_AUDIO_FFMPEG
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -162,4 +162,4 @@ bool Mp3Decoder::decode(const uint8_t* data, size_t length, const PcmFn& onPcm)
     return true;
 }
 
-#endif  // BJ_AUDIO_AAC
+#endif  // BJ_AUDIO_FFMPEG

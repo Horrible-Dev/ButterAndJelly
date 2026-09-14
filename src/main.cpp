@@ -2,8 +2,8 @@
 
 // main.cpp: window, renderer, and the frame loop.
 //
-// The same on every target: the Wii U's SDL port drives ProcUI itself, so
-// nothing here knows which machine it is on.
+// The Wii U's SDL port drives ProcUI itself, so nothing here knows which
+// machine it is on.
 
 #include <SDL.h>
 
@@ -19,41 +19,6 @@
 #include "ui/image_load.h"
 
 namespace {
-
-// Maps a --keys name onto an Action. Used only by the scripted-input path.
-Action ActionFromName(const std::string& name)
-{
-    if (name == "up")       return Action::Up;
-    if (name == "down")     return Action::Down;
-    if (name == "left")     return Action::Left;
-    if (name == "right")    return Action::Right;
-    if (name == "accept" || name == "a") return Action::Accept;
-    if (name == "back"   || name == "b") return Action::Back;
-    if (name == "menu")     return Action::Menu;
-    if (name == "refresh")  return Action::Refresh;
-    if (name == "options" || name == "x") return Action::Options;
-    if (name == "pageup")   return Action::PageUp;
-    if (name == "pagedown") return Action::PageDown;
-    return Action::None;
-}
-
-std::vector<Action> ParseKeyScript(const std::string& spec)
-{
-    std::vector<Action> out;
-    std::string token;
-    for (size_t i = 0; i <= spec.size(); ++i) {
-        if (i == spec.size() || spec[i] == ',') {
-            if (!token.empty()) {
-                const Action a = ActionFromName(token);
-                if (a != Action::None) out.push_back(a);
-                token.clear();
-            }
-        } else {
-            token += spec[i];
-        }
-    }
-    return out;
-}
 
 // The console outputs 720p; everything is laid out in these coordinates and
 // SDL scales to whatever the window actually is on a desktop.
@@ -71,29 +36,10 @@ extern "C" int main(int argc, char** argv)
     // if the next line is what kills it. Log::Write works without Log::Init.
     LOGF("[boot] %s %s starting", kAppName, kAppVersion);
 
-    // --shot <path> [seconds]: render for a moment, save one PNG, exit.
-    std::string shotPath;
-    std::string keyScript;
-    int shotDelayMs   = 6000;
-    int keyIntervalMs = 1200;
-
-    // The 360's CRT hands main no command line: argv is null and argc is
-    // not to be trusted with it.
-    if (!argv) argc = 0;
-    for (int i = 1; i < argc && argv[i]; ++i) {
-        const std::string arg = argv[i];
-        if (arg == "--shot" && i + 1 < argc) {
-            shotPath = argv[++i];
-            if (i + 1 < argc && argv[i + 1][0] != '-') {
-                shotDelayMs = (int)(atof(argv[++i]) * 1000.0);
-            }
-        } else if (arg == "--keys" && i + 1 < argc) {
-            keyScript = argv[++i];
-            if (i + 1 < argc && argv[i + 1][0] != '-') {
-                keyIntervalMs = (int)(atof(argv[++i]) * 1000.0);
-            }
-        }
-    }
+    // The 360's CRT hands main no command line, so argv is null there. This
+    // takes no arguments in any case.
+    (void)argc;
+    (void)argv;
 
     Platform::Init();
     Log::Init();
@@ -101,6 +47,15 @@ extern "C" int main(int argc, char** argv)
          Platform::DataDir().c_str(), Platform::AssetDir().c_str());
     LOGF("[boot] data directory is %s",
          Platform::FileExists(Platform::DataDir()) ? "there" : "MISSING");
+
+    // Before SDL_Init, the only time either is read. Android parks the loop
+    // and pauses the audio device separately; music has to survive both.
+    SDL_SetHint(SDL_HINT_ANDROID_BLOCK_ON_PAUSE, "0");
+    SDL_SetHint(SDL_HINT_ANDROID_BLOCK_ON_PAUSE_PAUSEAUDIO, "0");
+
+    // Otherwise the system finishes the activity instead of climbing out a
+    // level. Trapping it makes the app responsible for closing itself.
+    SDL_SetHint(SDL_HINT_ANDROID_TRAP_BACK_BUTTON, "1");
 
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMECONTROLLER | SDL_INIT_AUDIO) != 0) {
         LOGF("[boot] SDL_Init failed: %s", SDL_GetError());
@@ -115,6 +70,8 @@ extern "C" int main(int argc, char** argv)
 
     Settings settings;
     settings.load();
+    // Before anything else decides whether it has something to say.
+    Log::SetVerbose(settings.diagnostics);
 
 #ifdef __WIIU__
     // Which screens to draw to. Drawing to both costs a second scan out per
@@ -152,8 +109,17 @@ extern "C" int main(int argc, char** argv)
     }
 #endif
 
+    // The platform's name belongs in the app's own title bar, where it is
+    // deliberate. In the Dock and the window chrome it just looks like a
+    // build that escaped.
+#if defined(__WIIU__) || defined(_XBOX)
+    const char* const windowTitle = kAppTitle;
+#else
+    const char* const windowTitle = "Butter and Jelly";
+#endif
+
     SDL_Window* window = SDL_CreateWindow(
-        kAppName,
+        windowTitle,
         SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
         windowW, windowH, windowFlags);
     if (!window) {
@@ -162,6 +128,15 @@ extern "C" int main(int argc, char** argv)
         SDL_Quit();
         return 1;
     }
+
+#if !defined(__WIIU__) && !defined(_XBOX)
+    // The sidebar alone is 300 wide and the grid needs room beside it, so
+    // below this the layout has nowhere left to go.
+    SDL_SetWindowMinimumSize(window, 960, 540);
+    if (settings.windowX != 0 || settings.windowY != 0) {
+        SDL_SetWindowPosition(window, settings.windowX, settings.windowY);
+    }
+#endif
 
     const Uint32 rendererFlags = SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC;
     SDL_Renderer* renderer = SDL_CreateRenderer(window, -1, rendererFlags);
@@ -181,6 +156,11 @@ extern "C" int main(int argc, char** argv)
     // another, and point sampling shows it.
     SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "linear");
 
+    // A finger takes the same path as a mouse. SDL defaults this on, and the
+    // whole touch layer stops working without it.
+    SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "1");
+
+
     // A console has one fixed screen, so a logical size always fits. A
     // window can be any size, and lays itself out to the real one.
 #if defined(__WIIU__)
@@ -198,7 +178,7 @@ extern "C" int main(int argc, char** argv)
         // screen: straight into a texture, or through a color conversion
         // this CPU would rather not do.
         for (Uint32 i = 0; i < info.num_texture_formats; ++i) {
-            LOGF("[boot]   texture format: %s",
+            LOGV("[boot]   texture format: %s",
                  SDL_GetPixelFormatName(info.texture_formats[i]));
         }
     }
@@ -212,15 +192,11 @@ extern "C" int main(int argc, char** argv)
     {
         App app;
         app.setSettings(settings);
-        if (!shotPath.empty()) app.setAutoScreenshot(shotPath, shotDelayMs);
 
         if (!app.init(window, renderer)) {
             LOGF("[boot] app init failed");
             exitCode = 1;
         } else {
-            if (!keyScript.empty()) {
-                app.setScriptedInput(ParseKeyScript(keyScript), keyIntervalMs);
-            }
             while (app.frame()) {
                 // frame() blocks on vsync via SDL_RenderPresent.
             }

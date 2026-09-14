@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "core/ts_demux.h"
 
+#include <algorithm>
+
 #include <cstring>
 
 namespace {
@@ -121,11 +123,13 @@ void TsDemuxer::parsePat(const uint8_t* section, size_t length)
     if (length < 8 || section[0] != 0x00) return;   // table_id 0 is the PAT
 
     const size_t sectionLength = ((section[1] & 0x0F) << 8) | section[2];
-    if (sectionLength + 3 > length) return;
+    // A declared length under 5 would underflow the end below, and the walk
+    // has no other bound.
+    if (sectionLength < 5 || sectionLength + 3 > length) return;
 
     // Skip the 8 byte section header; stop before the 4 byte CRC.
     size_t offset = 8;
-    const size_t end = 3 + sectionLength - 4;
+    const size_t end = std::min(length, 3 + sectionLength - 4);
 
     while (offset + 4 <= end) {
         const int programNumber = (section[offset] << 8) | section[offset + 1];
@@ -144,11 +148,13 @@ void TsDemuxer::parsePmt(const uint8_t* section, size_t length)
     if (length < 12 || section[0] != 0x02) return;   // table_id 2 is the PMT
 
     const size_t sectionLength = ((section[1] & 0x0F) << 8) | section[2];
-    if (sectionLength + 3 > length) return;
+    // A declared length under 5 would underflow the end below, and the walk
+    // has no other bound.
+    if (sectionLength < 5 || sectionLength + 3 > length) return;
 
     const size_t programInfoLength = ((section[10] & 0x0F) << 8) | section[11];
     size_t offset = 12 + programInfoLength;
-    const size_t end = 3 + sectionLength - 4;
+    const size_t end = std::min(length, 3 + sectionLength - 4);
 
     while (offset + 5 <= end) {
         const uint8_t streamType = section[offset];
@@ -158,6 +164,9 @@ void TsDemuxer::parsePmt(const uint8_t* section, size_t length)
         // Take the first stream of each kind. Jellyfin gives us exactly one
         // of each, having already picked the tracks we asked for.
         if ((streamType == kStreamTypeH264 ||
+#if BJ_VIDEO_HEVC
+             streamType == kStreamTypeHevc ||
+#endif
              streamType == kStreamTypeMpeg4Part2) && videoPid_ < 0) {
             videoPid_        = pid;
             videoStreamType_ = streamType;

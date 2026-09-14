@@ -1,11 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-// jellyfin.h: Jellyfin server client. Discovery, Quick Connect auth, browse,
-// and stream URL construction.
+// jellyfin.h: Jellyfin server client. Discovery, auth, browse, stream URLs.
 //
-// Every call here blocks. The UI runs them on a worker thread; the CLI test
-// harness calls them straight. Keeping the core synchronous means the same
-// code path is exercised both ways.
+// Every call here blocks. The UI runs them on a worker thread.
 
 #pragma once
 
@@ -14,9 +11,7 @@
 
 #include <vector>
 
-// Where an item came from, and so what can be done with it. Jellyfin items
-// play; Seerr items are things the library does not have yet, so they are
-// asked for instead.
+// Jellyfin items play; Seerr items are asked for.
 enum class MediaSource { Jellyfin, Seerr };
 
 // A server found by UDP broadcast on the local network.
@@ -26,8 +21,36 @@ struct JfServer {
     std::string address;   // full base URL, e.g. "http://192.168.1.10:8096"
 };
 
-// A top-level library ("Movies", "Music"). collectionType is the machine
-// readable kind: "movies", "tvshows", "music", "photos", ...
+// A server someone has finished setting up. The session lives in its own
+// file beside this one.
+struct JfSavedServer {
+    // The address in use. Always one of `endpoints`, and the one that
+    // answered last.
+    std::string url;
+    // Every way in to the same machine, tried in order: a local address at
+    // home and a name from outside are the same server.
+    std::vector<std::string> endpoints;
+
+    std::string name;       // what the server calls itself
+    std::string label;      // what its owner calls it, if anything
+    std::string userName;   // who was signed in, empty if nobody is
+
+    // Indices into the UI's own tables; meaningless to the protocol.
+    int face = 0;
+    int tint = 0;
+
+    // Per server, not per app. 0 automatic, 1 the Jellyfin account at an
+    // address given by hand, 2 its own account.
+    int         seerrSetup = 0;
+    std::string seerrUrl;
+
+    // What to show. Empty is not "unnamed", it is "the server never said".
+    std::string title() const {
+        if (!label.empty()) return label;
+        return name.empty() ? std::string("Jellyfin") : name;
+    }
+};
+
 struct JfLibrary {
     std::string id;
     std::string name;
@@ -87,10 +110,16 @@ struct JfPerson {
     std::string role;
     std::string type;          // "Actor" | "Director" | "Writer" ...
     std::string primaryTag;
+    // Set for anyone who arrived from TMDB; empty for the library's own.
+    std::string imageUrl;
 };
 
-// One row in a library listing. Deliberately flat: the console renders from
-// this directly, no second lookup.
+// One of the "IMDb", "TMDB" links a detail page lists.
+struct JfLink {
+    std::string name;
+    std::string url;
+};
+
 struct JfItem {
     // Seerr fills these two; Jellyfin leaves them at their defaults and the
     // art cache builds its own URL from id and primaryTag instead.
@@ -102,6 +131,30 @@ struct JfItem {
     std::string type;          // "MusicAlbum" | "Audio" | "Movie" | "Series" ...
     std::string overview;
     std::string primaryTag;    // ImageTags.Primary, for cache-correct art URLs
+    // The wide picture behind a detail page, and the title as artwork where
+    // the item has one. Both empty on anything the server has no art for.
+    std::string backdropTag;   // BackdropImageTags[0]
+    std::string logoTag;       // ImageTags.Logo
+    // An album has no backdrop of its own; the artist does. The same gives
+    // an episode its series' artwork.
+    std::string parentArtId;
+    std::string parentBackdropTag;
+    std::string parentLogoId;
+    std::string parentLogoTag;
+
+    // Whichever of the two actually exists, and the item it belongs to.
+    std::string backdropOwner() const {
+        return backdropTag.empty() ? parentArtId : id;
+    }
+    std::string backdrop() const {
+        return backdropTag.empty() ? parentBackdropTag : backdropTag;
+    }
+    std::string logoOwner() const {
+        return logoTag.empty() ? parentLogoId : id;
+    }
+    std::string logo() const {
+        return logoTag.empty() ? parentLogoTag : logoTag;
+    }
     std::string albumArtist;
     std::string album;
     std::string albumId;
@@ -130,6 +183,17 @@ struct JfItem {
     double      communityRating = 0.0;
     double      criticRating = 0.0;
     std::string tagline;
+    std::string tags;            // joined, the free-form ones a detail page lists
+    std::vector<JfLink> links;   // ExternalUrls: IMDb, TMDB and the rest
+    // RemoteTrailers, which are links out rather than files: a machine with
+    // a browser can follow one, a console cannot.
+    std::string trailerUrl;
+    std::string endDate;         // series only, so the years read as a range
+
+    // The only way to ask anyone else about something in the library.
+    // Without it, matching means guessing from a title and a year.
+    std::string tmdbId;
+    std::string imdbId;
     std::string premiereDate;    // ISO 8601, as the server sent it
     std::string status;          // series only: "Continuing" | "Ended"
     int         childCount = 0;  // seasons in a series, tracks in an album
@@ -172,6 +236,8 @@ struct JfQuery {
     std::string studios;            // pipe separated
     std::string nameStartsWith;
     std::string mediaTypes;
+    std::string albumArtistIds;   // everything one artist is credited on
+    std::string albumIds;         // the tracks of one record, and no others
     int         isFavorite = -1;    // -1 leaves it out of the query
     int         isPlayed   = -1;
     // Extra Fields to ask for, appended to the ones every listing needs.
@@ -216,10 +282,20 @@ public:
     // GET /System/Info/Public. Confirms the URL really is a Jellyfin server
     // and fills serverName before the user commits to signing in.
     bool ping(std::string& serverNameOut, std::string& error);
+    // What the last ping or sign-in said this server calls itself.
+    std::string serverName() const { return serverName_; }
+
+    // Newest use first. Written whenever a session is saved.
+    static std::vector<JfSavedServer> savedServers();
+    static void rememberServer(const JfSavedServer& server);
+    // Drops the entry and the session file with it, so the next visit starts
+    // from nothing.
+    static void forgetServer(const std::string& url);
 
     // ---- Quick Connect ---------------------------------------------------
-    // POST /QuickConnect/Initiate. On success `code` is the six characters
-    // the user types into Jellyfin's web UI.
+    // Whether the server offers it at all, so the sign-in screen does not
+    // start a code that will never be approved.
+    bool quickConnectEnabled();
     bool quickConnectStart(std::string& code, std::string& error);
 
     // One poll of /QuickConnect/Connect. Call every couple of seconds.
@@ -239,12 +315,16 @@ public:
     std::string serverHost() const;
 
     // ---- Username/password (fallback for servers with Quick Connect off) --
+    // Name and password, for a server with Quick Connect turned off.
     bool authenticateByName(const std::string& username,
                             const std::string& password,
                             std::string& error);
 
     // ---- Session ---------------------------------------------------------
     bool        signedIn() const { return !accessToken_.empty(); }
+    // A saved session outlives the server's memory of it, and finding out on
+    // the first page of a library looks like the library being empty.
+    bool        sessionValid();
     std::string userName() const { return userName_; }
     std::string userId()   const { return userId_; }
     std::string deviceId() const { return deviceId_; }
@@ -257,6 +337,12 @@ public:
     bool saveSession() const;
     void signOut();        // also tells the server to drop the session
 
+    // The lookup the server uses to identify a file, pointed at a name
+    // instead, so it answers with TMDB records and no key of our own.
+    // Administrators only on some servers, where a refusal means no shelf.
+    std::vector<JfItem> remoteSearch(const std::string& query,
+                                     std::string& error, int limit = 20);
+
     // ---- Browse ----------------------------------------------------------
     std::vector<JfLibrary> libraries(std::string& error);
     std::vector<JfItem>    items(const JfQuery& query, std::string& error);
@@ -267,8 +353,15 @@ public:
     // Rows for a home screen. Each is a plain list the grid can render.
     std::vector<JfItem> resumable(std::string& error, int limit = 20);
     std::vector<JfItem> nextUp(std::string& error, int limit = 20);
-    std::vector<JfItem> recentlyAdded(std::string& error, int limit = 20);
+    // Newest first. A library id narrows it to that shelf, which is how
+    // the home screen builds a row per library.
+    std::vector<JfItem> recentlyAdded(std::string& error, int limit = 20,
+                                      const std::string& libraryId = "");
     std::vector<JfItem> favorites(std::string& error, int limit = 20);
+    // What the server thinks is like this one. Its own endpoint rather than
+    // a genre query: the server weighs people and studios too.
+    std::vector<JfItem> similar(const std::string& itemId, std::string& error,
+                                int limit = 16);
     std::vector<JfItem> search(const std::string& term, std::string& error,
                                int limit = 60);
 
@@ -277,7 +370,9 @@ public:
     void setFavorite(const std::string& itemId, bool favorite);
 
     // What the items under `parentId` actually carry, for a filter menu.
-    bool filterOptions(const std::string& parentId, JfFilterOptions& out,
+    bool filterOptions(const std::string& parentId,
+                       const std::string& includeItemTypes,
+                       JfFilterOptions& out,
                        std::string& error);
 
     // Everything a detail screen shows, chapters and cast included.
@@ -294,26 +389,48 @@ public:
                                  const std::string& seasonId,
                                  std::string& error);
 
+    // One line of a song, and when it is sung. A file with no timing gives
+    // every line a start of -1, and it is read rather than followed.
+    struct JfLyricLine {
+        double      start = -1.0;   // seconds, -1 when the file has no timing
+        std::string text;
+    };
+    // Empty when the track has none, which is the common case and not an
+    // error worth reporting.
+    std::vector<JfLyricLine> lyrics(const std::string& itemId);
+
+    // ---- Music -----------------------------------------------------------
+    // One track as a plain HTTP stream, handed over as it is where the
+    // container is one this build decodes without a parser.
+    std::string audioStreamUrl(const std::string& itemId) const;
+
+    // Tracks of an album, in disc and track order.
+    std::vector<JfItem> albumTracks(const std::string& albumId,
+                                    std::string& error);
+    // Everything on one playlist, in the order it was put there.
+    std::vector<JfItem> playlistItems(const std::string& playlistId,
+                                      std::string& error);
+    // Artists and playlists have endpoints of their own rather than being an
+    // item type a /Items query will return.
+    std::vector<JfItem> albumArtists(const std::string& parentId,
+                                     std::string& error, int startIndex = 0,
+                                     int limit = 0, int* total = nullptr);
+    std::vector<JfItem> playlists(std::string& error);
+
     // ---- URLs ------------------------------------------------------------
-    // Primary artwork, scaled server side. Both dimensions, so the server crops
-    // and resamples to the tile's shape instead of the client rescaling.
+    // Scaled server side, both dimensions, so it crops to the tile's shape.
+    // "Primary", "Backdrop" or "Logo". The last two are fitted rather than
+    // filled: cropping a still loses the middle of the shot, and a logo is
+    // lettering on transparency.
     std::string imageUrl(const std::string& itemId,
                          const std::string& primaryTag,
                          int maxWidth,
-                         int maxHeight) const;
-
-    // 16-bit PCM in a WAV container, so no codec is needed here. About
-    // 1.5 Mbit/s.
-    std::string audioPcmUrl(const std::string& itemId) const;
-
-    // Audio in its original form, no transcode. Cheaper on the network and
-    // on the server, but only usable for formats we can actually decode.
-    std::string audioDirectUrl(const std::string& itemId) const;
+                         int maxHeight,
+                         const char* imageType = "Primary") const;
 
     // ---- Video playback --------------------------------------------------
-    // Which version, and which tracks within it, playback should use. Left
-    // alone this asks for the first version and the tracks the server would
-    // pick itself.
+    // Left alone, asks for the first version and the server's own choice of
+    // tracks.
     struct PlaybackRequest {
         std::string mediaSourceId;
         int     audioIndex    = -1;   // -1 keeps the source's own default
@@ -332,10 +449,8 @@ public:
         int  videoLevel   = 0;
         int  width        = 0;
         int  height       = 0;
-        // How the picture should be shaped on screen, which is not always
-        // the shape of the coded frame: anamorphic sources store narrow
-        // pixels and rely on this to be stretched back out. Zero when the
-        // server did not say, in which case the coded frame is the answer.
+        // Not always the shape of the coded frame: anamorphic sources store
+        // narrow pixels. Zero where the server did not say.
         double displayAspect = 0.0;
         bool directPlay   = false;
 
@@ -363,18 +478,11 @@ public:
     };
     void setStreamPrefs(const StreamPrefs& prefs) { prefs_ = prefs; }
 
-    // HLS master playlist for `plan`, capped at `maxHeight`.
-    //
-    // Asking for the source's own codec, profile and level makes the server
-    // copy the video stream instead of re-encoding it, so it only has to
-    // transcode the audio. Segments come back as MPEG-TS carrying H.264 in
-    // Annex-B, which is what the console's decoder takes directly.
+    // Capped at `maxHeight`. Asking for the source's own codec, profile and
+    // level makes the server copy the video and transcode only the audio.
+    // Segments are MPEG-TS carrying Annex-B H.264.
     std::string videoHlsUrl(const PlaybackPlan& plan, int maxHeight,
                             int64_t startTicks = 0) const;
-
-    // The file itself, no server side work at all. Only usable where the
-    // container and both codecs are ones this build can demux and decode.
-    std::string videoDirectUrl(const PlaybackPlan& plan) const;
 
     // A text subtitle track as a standalone file, for drawing ourselves.
     // Bitmap tracks have no useful answer here and must be burned in.
@@ -403,12 +511,22 @@ public:
     void stopTranscode(const std::string& playSessionId);
 
     // ---- Playback reporting ---------------------------------------------
-    // Keeps "resume" and "now playing" working on other clients.
-    void reportPlaybackStart(const std::string& itemId);
+    // Keeps resume and now playing working on other clients. PlayMethod is
+    // what the dashboard shows and what a reporting plugin records.
+    enum class PlayMethod { DirectPlay, DirectStream, Transcode };
+
+    // `session` is the PlaySessionId from PlaybackInfo. Without it, stopping
+    // playback from elsewhere fails to kill the encoder.
+    void reportPlaybackStart(const std::string& itemId,
+                             const std::string& session = std::string(),
+                             PlayMethod method = PlayMethod::Transcode);
     void reportPlaybackProgress(const std::string& itemId,
+                                const std::string& session,
+                                PlayMethod method,
                                 int64_t positionTicks,
                                 bool paused);
     void reportPlaybackStopped(const std::string& itemId,
+                               const std::string& session,
                                int64_t positionTicks);
     // Keeps a transcode alive while paused. The server reaps sessions that
     // stop reporting.
@@ -416,6 +534,11 @@ public:
 
 private:
     static std::vector<JfItem> parseItemList(const std::string& body);
+
+    // Retried under the older spelling. Nothing reads the reply, so a server
+    // that does not know the route has to be noticed here.
+    void userDataWrite(bool add, const std::string& modern,
+                       const std::string& legacy);
 
     std::string authHeaderValue() const;
     std::string apiUrl(const std::string& path) const;
@@ -430,6 +553,7 @@ private:
     std::string accessToken_;
     std::string userId_;
     std::string userName_;
+    std::string serverName_;
     std::string deviceId_;
 
     std::string qcSecret_;

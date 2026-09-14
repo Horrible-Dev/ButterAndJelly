@@ -6,6 +6,8 @@
 
 #include "core/platform.h"
 
+#include "ui/image_scale.h"
+
 #if !BJ_IMAGE_SDL
 
 #include <cstdint>
@@ -63,7 +65,8 @@ bool Init() { return true; }
 void Quit() {}
 const char* LastError() { return g_error; }
 
-SDL_Texture* LoadTexture(SDL_Renderer* renderer, const std::string& path)
+SDL_Texture* LoadTexture(SDL_Renderer* renderer, const std::string& path,
+                         int maxW, int maxH)
 {
     std::vector<unsigned char> file;
     if (!ReadWholeFile(path, file)) return nullptr;
@@ -82,8 +85,24 @@ SDL_Texture* LoadTexture(SDL_Renderer* renderer, const std::string& path)
                   ((Uint32)p[1] << 8)  | (Uint32)p[2];
     }
 
+    // Averaged down to what it will be drawn at, before it costs a texture.
+    // The machine that needs this most is the one with 64MB and the fewest
+    // texture slots, and it is the same work either way.
+    std::vector<Uint32> reduced;
+    if (Image::WorthScaling(w, h, maxW, maxH)) {
+        int dw = 0, dh = 0;
+        Image::ScaledSize(w, h, maxW, maxH, &dw, &dh);
+        reduced.resize((size_t)dw * (size_t)dh);
+        Image::BoxScale(argb, w, h, reduced.data(), dw, dh);
+        stbi_image_free(pixels);
+        pixels = nullptr;
+        argb   = reduced.data();
+        w = dw;
+        h = dh;
+    }
+
     // Streaming and padded to a power of two: anything else samples the
-    // neighbouring texture's memory. The image sits in the top left.
+    // neighboring texture's memory. The image sits in the top left.
     const int texW = NextPowerOfTwo(w);
     const int texH = NextPowerOfTwo(h);
     SDL_Texture* texture = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ARGB8888,

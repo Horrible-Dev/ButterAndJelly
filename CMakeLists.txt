@@ -1,12 +1,15 @@
-# WiiU Butter and Jelly - a Jellyfin client for the Wii U.
+# Butter and Jelly, the CMake half of the build. Both Xboxes use makefiles.
 #
-# One tree, two targets:
-#   host    cmake -B build -G Ninja
-#   console cmake -B build-wiiu -G Ninja \
-#             -DCMAKE_TOOLCHAIN_FILE=$DEVKITPRO/cmake/WiiU.cmake
+#   host     cmake -B build -G Ninja
+#   Wii U    cmake -B build-wiiu -G Ninja \
+#              -DCMAKE_TOOLCHAIN_FILE=$DEVKITPRO/cmake/WiiU.cmake
+#   Android  driven by Gradle from android/, which drives this through the NDK
 #
-# The console toolchain sets NINTENDO_WIIU, which is how everything below
-# decides which platform layer to compile.
+# NINTENDO_WIIU comes from the devkitPro toolchain and ANDROID from the NDK's.
+# Those two decide which platform layer is compiled.
+#
+# Android links nothing from the system: SDL2, curl and mbedTLS are all built
+# from third_party here, because an APK has to carry its own.
 
 cmake_minimum_required(VERSION 3.16)
 project(butterandjelly VERSION 0.1.3 LANGUAGES C CXX)
@@ -25,48 +28,97 @@ endif()
 add_library(cjson STATIC third_party/cJSON/cJSON.c)
 target_include_directories(cjson PUBLIC third_party/cJSON)
 
+if(ANDROID)
+    # Android 15 runs on 16KB pages, and a library linked for 4KB will not
+    # load there. Set before anything is added so SDL2 and curl get it too.
+    add_link_options(-Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384)
+
+    set(SDL_SHARED ON  CACHE BOOL "" FORCE)
+    set(SDL_STATIC OFF CACHE BOOL "" FORCE)
+    set(SDL_TEST   OFF CACHE BOOL "" FORCE)
+    add_subdirectory(third_party/SDL2-android EXCLUDE_FROM_ALL)
+
+    set(ENABLE_PROGRAMS      OFF CACHE BOOL "" FORCE)
+    set(ENABLE_TESTING       OFF CACHE BOOL "" FORCE)
+    set(MBEDTLS_AS_SUBPROJECT ON  CACHE BOOL "" FORCE)
+    # Before either library is added, because both compile against these
+    # structures and the setting changes their layout. See the header.
+    add_compile_definitions(
+        MBEDTLS_USER_CONFIG_FILE="${CMAKE_SOURCE_DIR}/third_party/mbedtls-threading.h")
+    add_subdirectory(third_party/mbedtls EXCLUDE_FROM_ALL)
+
+    # curl finds mbedTLS through these rather than a system pkg-config.
+    set(CURL_USE_MBEDTLS   ON  CACHE BOOL "" FORCE)
+    set(CURL_USE_OPENSSL   OFF CACHE BOOL "" FORCE)
+    set(CURL_USE_LIBPSL    OFF CACHE BOOL "" FORCE)
+    set(USE_LIBIDN2        OFF CACHE BOOL "" FORCE)
+    set(CURL_ZLIB          OFF CACHE STRING "" FORCE)
+    set(CURL_BROTLI        OFF CACHE BOOL "" FORCE)
+    set(CURL_ZSTD          OFF CACHE BOOL "" FORCE)
+    set(BUILD_CURL_EXE     OFF CACHE BOOL "" FORCE)
+    # curl would otherwise try to export a package that names mbedTLS targets
+    # this build never installs.
+    set(CURL_ENABLE_EXPORT_TARGET OFF CACHE BOOL "" FORCE)
+    set(BUILD_EXAMPLES     OFF CACHE BOOL "" FORCE)
+    set(BUILD_TESTING      OFF CACHE BOOL "" FORCE)
+    set(BUILD_SHARED_LIBS  OFF CACHE BOOL "" FORCE)
+    set(BUILD_STATIC_LIBS  ON  CACHE BOOL "" FORCE)
+    set(ENABLE_CURL_MANUAL   OFF CACHE BOOL "" FORCE)
+    set(BUILD_LIBCURL_DOCS   OFF CACHE BOOL "" FORCE)
+    set(BUILD_MISC_DOCS      OFF CACHE BOOL "" FORCE)
+    set(CURL_DISABLE_LDAP  ON  CACHE BOOL "" FORCE)
+    set(CURL_DISABLE_LDAPS ON  CACHE BOOL "" FORCE)
+    set(CURL_CA_BUNDLE "none" CACHE STRING "" FORCE)
+    set(CURL_CA_PATH   "none" CACHE STRING "" FORCE)
+    set(MBEDTLS_INCLUDE_DIRS "${CMAKE_SOURCE_DIR}/third_party/mbedtls/include"
+        CACHE PATH "" FORCE)
+    set(MBEDTLS_LIBRARY     mbedtls    CACHE STRING "" FORCE)
+    set(MBEDX509_LIBRARY    mbedx509   CACHE STRING "" FORCE)
+    set(MBEDCRYPTO_LIBRARY  mbedcrypto CACHE STRING "" FORCE)
+    add_subdirectory(third_party/curl EXCLUDE_FROM_ALL)
+endif()
+
+# ------------------------------------------------------------ source lists
+
+# One `NAME := a \ b \ c` list out of mk/sources.mk.
+function(bj_sources name out)
+    file(READ "${CMAKE_CURRENT_SOURCE_DIR}/mk/sources.mk" _text)
+    string(REGEX REPLACE "#[^\n]*" "" _text "${_text}")
+    string(REGEX REPLACE "\\\\[ \t]*\r?\n" " " _text "${_text}")
+    if(NOT _text MATCHES "${name}[ \t]*:=([^\n]*)")
+        message(FATAL_ERROR "mk/sources.mk names no ${name}")
+    endif()
+    string(STRIP "${CMAKE_MATCH_1}" _list)
+    string(REGEX REPLACE "[ \t]+" ";" _list "${_list}")
+    set(${out} "${_list}" PARENT_SCOPE)
+endfunction()
+
 # --------------------------------------------------------------------- core
 
-set(CORE_SOURCES
-    src/core/thread.cpp
-    src/core/log.cpp
-    src/core/json.cpp
-    src/core/ts_demux.cpp
-    src/core/video_frame.cpp
-    src/core/hls.cpp
-    src/core/settings.cpp
-    src/core/audio_decoder_minimp3.cpp
-    src/core/audio_decoder_mpg123.cpp
-    src/core/audio_decoder_ffmpeg.cpp
-    src/core/audio_output.cpp
-    src/core/player.cpp
-    src/core/jellyfin.cpp
-    src/core/seerr.cpp
-    src/core/secret_store.cpp
-    src/core/discovery.cpp
-    src/platform/http_curl.cpp
-)
+bj_sources(BJ_CORE CORE_SOURCES)
+bj_sources(BJ_SDL_MEDIA _sdl_media)
+bj_sources(BJ_AUDIO_EXTRA _audio_extra)
 
 if(NINTENDO_WIIU)
-    list(APPEND CORE_SOURCES
-        src/platform/wiiu/platform_wiiu.cpp
-        src/platform/wiiu/video_decoder_h264dec.cpp
-        src/platform/wiiu/gx2_video.cpp)
+    bj_sources(BJ_WIIU _platform)
+elseif(ANDROID)
+    bj_sources(BJ_ANDROID _platform)
 else()
-    list(APPEND CORE_SOURCES
-        src/platform/desktop/platform_desktop.cpp
-        src/platform/desktop/video_decoder_ffmpeg.cpp)
+    bj_sources(BJ_DESKTOP _platform)
 endif()
+list(APPEND CORE_SOURCES ${_platform} ${_audio_extra})
 
 add_library(bjcore STATIC ${CORE_SOURCES})
 target_include_directories(bjcore PUBLIC src)
 target_link_libraries(bjcore PUBLIC cjson)
 
-# MP3 decoding, the same library on both targets.
-find_package(PkgConfig REQUIRED)
-pkg_check_modules(MPG123 REQUIRED libmpg123)
-target_include_directories(bjcore PUBLIC ${MPG123_INCLUDE_DIRS})
-target_link_libraries(bjcore PUBLIC ${MPG123_LINK_LIBRARIES})
+if(NOT ANDROID)
+    # MP3 decoding, the same library on the Wii U and the desktop.
+    find_package(PkgConfig REQUIRED)
+    pkg_check_modules(MPG123 REQUIRED libmpg123)
+    target_include_directories(bjcore PUBLIC ${MPG123_INCLUDE_DIRS})
+    target_link_libraries(bjcore PUBLIC ${MPG123_LINK_LIBRARIES})
+endif()
 
 if(NINTENDO_WIIU)
     # devkitPro ships plain .pc files for these; pkg-config is the supported
@@ -76,6 +128,9 @@ if(NINTENDO_WIIU)
     target_include_directories(bjcore PUBLIC ${CURL_INCLUDE_DIRS})
     target_link_libraries(bjcore PUBLIC ${CURL_LINK_LIBRARIES} wut)
     target_compile_definitions(bjcore PUBLIC __WIIU__)
+elseif(ANDROID)
+    target_link_libraries(bjcore PUBLIC CURL::libcurl SDL2::SDL2
+        mediandk android log)
 else()
     find_package(CURL REQUIRED)
     target_link_libraries(bjcore PUBLIC CURL::libcurl)
@@ -88,36 +143,37 @@ else()
     target_link_libraries(bjcore PUBLIC ${FFMPEG_LINK_LIBRARIES})
 endif()
 
-# SDL provides the audio device on both targets, so the core needs its
-# headers. Linking happens with the executables.
-pkg_check_modules(SDL2_FOR_CORE REQUIRED sdl2)
-target_include_directories(bjcore PUBLIC ${SDL2_FOR_CORE_INCLUDE_DIRS})
-target_link_libraries(bjcore PUBLIC ${SDL2_FOR_CORE_LINK_LIBRARIES})
+if(NOT ANDROID)
+    # SDL provides the audio device everywhere, so the core needs its headers.
+    # Linking happens with the executables.
+    pkg_check_modules(SDL2_FOR_CORE REQUIRED sdl2)
+    target_include_directories(bjcore PUBLIC ${SDL2_FOR_CORE_INCLUDE_DIRS})
+    target_link_libraries(bjcore PUBLIC ${SDL2_FOR_CORE_LINK_LIBRARIES})
+endif()
 
 find_package(Threads REQUIRED)
 target_link_libraries(bjcore PUBLIC Threads::Threads)
 
 # --------------------------------------------------------------- SDL2 app
 
-# pkg-config is the one discovery mechanism both sides agree on: Homebrew
-# ships .pc files, and so does every devkitPro portlib.
+bj_sources(BJ_APP APP_SOURCES)
+list(APPEND APP_SOURCES ${_sdl_media})
+
+if(ANDROID)
+    # SDLActivity dlopens libmain.so and calls SDL_main, so the app is a
+    # shared library rather than an executable, and the name is not ours.
+    add_library(main SHARED ${APP_SOURCES})
+    target_include_directories(main PRIVATE third_party/stb)
+    target_link_libraries(main PRIVATE bjcore SDL2::SDL2 SDL2::SDL2main)
+    return()
+endif()
+
+# pkg-config is the one discovery mechanism the remaining targets agree on:
+# Homebrew ships .pc files, and so does every devkitPro portlib.
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(SDL2       REQUIRED sdl2)
 pkg_check_modules(SDL2_IMAGE REQUIRED SDL2_image)
 pkg_check_modules(SDL2_TTF   REQUIRED SDL2_ttf)
-
-set(APP_SOURCES
-    src/main.cpp
-    src/core/worker.cpp
-    src/ui/app.cpp
-    src/ui/art_cache.cpp
-    src/ui/render.cpp
-    src/ui/input_hint.cpp
-    src/ui/image_load_sdl.cpp
-    src/ui/image_load_stb.cpp
-    src/ui/text_font_stb.cpp
-    src/ui/text_font_ttf.cpp
-)
 
 add_executable(butterandjelly ${APP_SOURCES})
 target_link_libraries(butterandjelly PRIVATE bjcore)

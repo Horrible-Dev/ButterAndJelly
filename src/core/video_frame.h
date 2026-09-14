@@ -2,9 +2,9 @@
 
 // Decoded frames, and the color conversion for platforms that need one.
 //
-// Frames carry a luma plane and two chroma planes at half resolution. The
-// Wii U converts on the CPU, because its SDL renderer takes RGB only; the
-// Xbox 360 hands the planes to the GPU and never calls the converter.
+// A luma plane and two chroma planes at half resolution. The Wii U converts
+// on the CPU, its SDL renderer taking RGB only; the 360 hands the planes to
+// the GPU.
 
 #pragma once
 
@@ -12,16 +12,12 @@
 #include <memory>
 #include <vector>
 
-// How the two chroma planes sit in the chroma buffer.
-//
-// Interleaved is NV12, U and V alternating, which the Wii U's decoder
-// produces. Planar is I420, the U plane then the V plane, which libavcodec
-// produces and SDL's YUV upload takes.
+// Interleaved is NV12, U and V alternating, from the Wii U's decoder. Planar
+// is I420, U then V, from libavcodec and what SDL's YUV upload takes.
 enum class ChromaLayout { Interleaved, Planar };
 
-// A borrowed view of a decoded frame, valid only for the duration of the
-// callback that delivers it. Lets the hardware decoder hand over its own
-// output buffer without copying it first.
+// Valid only for the callback that delivers it, so a hardware decoder can
+// hand over its own buffer without a copy.
 struct Nv12View {
     const uint8_t* luma   = nullptr;
     const uint8_t* chroma = nullptr;
@@ -53,9 +49,8 @@ struct Nv12Frame {
 
     bool valid() const { return width > 0 && height > 0 && !luma.empty(); }
 
-    // Copies a view into this frame, reusing the existing allocations when
-    // they are already big enough. Recycled frames therefore cost a memcpy
-    // and no allocation, which matters at 24 frames a second.
+    // Reuses the existing allocations where they are big enough, so a
+    // recycled frame costs a memcpy and no allocation.
     void copyFrom(const Nv12View& view);
 };
 
@@ -63,9 +58,8 @@ struct Nv12Frame {
 // Rec.709 for high definition; picking the wrong one shifts every color.
 enum class ColorSpace { Bt601, Bt709 };
 
-// Byte order within a pixel in memory, not the SDL format name: on a little
-// endian machine SDL_PIXELFORMAT_ARGB8888 is B,G,R,A. Prefer PixelBytes,
-// which asks SDL; this is for callers with no renderer to ask.
+// Byte order in memory, not the SDL name: ARGB8888 is B,G,R,A on a little
+// endian machine. Prefer PixelBytes; this is for callers with no renderer.
 enum class PixelOrder { Rgba, Argb, Bgra };
 
 // Where each channel's byte sits within a 32-bit pixel.
@@ -84,10 +78,8 @@ inline ColorSpace ColorSpaceForHeight(int height)
     return height >= 576 ? ColorSpace::Bt709 : ColorSpace::Bt601;
 }
 
-// Converts NV12 to packed 32-bit RGBA (byte order R,G,B,A) on the calling
-// thread. Fine for one-off conversions; too slow alone for live playback,
-// where measurements on the console put a 720p frame at 42ms against a 41.7ms
-// budget.
+// On the calling thread. Too slow alone for live playback: a 720p frame
+// measures 42ms on the console against a 41.7ms budget.
 void ConvertNv12ToRgba(const Nv12Frame& frame,
                        uint8_t* destination,
                        int destinationStride,

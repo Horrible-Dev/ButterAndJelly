@@ -2,13 +2,11 @@
 
 // seerr.h: discovery and requests through a Seerr server.
 //
-// Seerr holds what the library does not: things to browse and ask for rather
-// than play. Items come back shaped like Jellyfin's so the same grid, art
-// cache and detail screen draw them, with source set to Seerr so the UI
-// offers Request where it would otherwise offer Play.
+// Items come back shaped like Jellyfin's, so the same grid, art cache and
+// detail screen draw them, with source set to Seerr.
 //
-// Signs in as the Jellyfin account through Seerr's own Quick Connect, or
-// with a user name and password, or from an API key in seerr.txt.
+// Signs in as the Jellyfin account through Seerr's own Quick Connect, with a
+// user name and password, or from an API key in seerr.txt.
 
 #pragma once
 
@@ -17,6 +15,7 @@
 
 #include "core/http.h"
 #include "core/jellyfin.h"
+#include "core/watch.h"
 
 class SeerrClient {
 public:
@@ -48,6 +47,23 @@ public:
 
     // Signs in with no interaction: `jellyfin` approves the code itself.
     bool signInWithJellyfin(JellyfinClient& jellyfin, std::string& error);
+
+    // Not the library's opinion, and not limited to what anybody owns.
+    std::vector<JfItem> recommendations(const std::string& mediaType,
+                                        long long tmdbId, std::string& error,
+                                        int limit = 20);
+
+    // ---- where to watch --------------------------------------------------
+    // Proxies TMDB, so no key of our own is needed. Passes on two of the
+    // five tiers.
+    bool watchProviders(const std::string& mediaType,
+                        const std::string& region,
+                        std::vector<WatchProvider>& out, std::string& error);
+    bool watchRegions(std::vector<WatchRegion>& out, std::string& error);
+    bool watchAvailability(const std::string& mediaType,
+                           const std::string& tmdbId,
+                           const std::string& region,
+                           WatchAvailability& out, std::string& error);
 
     // Tries a Jellyfin account first, then a local Seerr one.
     // `persist` off leaves the saved session alone.
@@ -93,10 +109,9 @@ public:
     // Asks for an item. tmdbId and mediaType come from the item's own id.
     bool request(const JfItem& item, std::string& error);
 
-    // What has been asked for. `filter` is the API's own vocabulary:
-    // "all", "pending", "approved", "processing", "available".
-    // A request only carries an id, so each one is looked up in turn to get
-    // a title and a poster.
+    // `filter` is the API's own vocabulary: "all", "pending", "approved",
+    // "processing", "available". A request carries only an id, so each is
+    // looked up in turn for a title and a poster.
     std::vector<JfItem> requests(const char* filter, std::string& error,
                                  int limit = 30);
     std::vector<JfItem> requests(const char* filter, int page, int limit,

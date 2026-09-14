@@ -1,10 +1,13 @@
 #!/usr/bin/env sh
 # Build Butter and Jelly.
 #
-#   scripts/build.sh              both consoles
+#   scripts/build.sh              every console
 #   scripts/build.sh wiiu         Wii U only
 #   scripts/build.sh xenon        Xbox 360 only
 #   scripts/build.sh xbox         Original Xbox only
+#   scripts/build.sh android      Android APK, for sideloading
+#   scripts/build.sh android-release  signed .aab, for Play
+#   scripts/build.sh android-apk      signed .apk, for handing to somebody
 #   scripts/build.sh clean        remove build output
 #
 # Requirements are checked before anything is built, and each one names what to
@@ -15,7 +18,7 @@ set -e
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
 
-VERSION=$(sed -n 's/.*kAppVersion *= *"\([^"]*\)".*/\1/p' src/core/platform.h)
+VERSION=$(sed -n 's/^#define BJ_APP_VERSION *"\([^"]*\)".*/\1/p' src/core/platform.h)
 OUT=$ROOT/dist
 
 die() { echo "$*" >&2; exit 1; }
@@ -110,9 +113,13 @@ package_xbox() {
     rm -rf "$stage"; mkdir -p "$stage/butterandjelly/fonts" "$stage/butterandjelly/icons"
     cp bin/default.xbe "$stage/butterandjelly/"
     cp assets/fonts/NotoSans-*.ttf assets/fonts/input_xbox.ttf \
-       assets/fonts/OFL.txt assets/fonts/KENNEY-CC0.txt "$stage/butterandjelly/fonts/"
+       assets/fonts/MaterialIcons-Regular.ttf \
+       assets/fonts/OFL.txt assets/fonts/KENNEY-CC0.txt \
+       assets/fonts/MATERIAL-APACHE-2.0.txt "$stage/butterandjelly/fonts/"
     sed -e "s/@VERSION@/$VERSION/" packaging/README.xbox.txt > "$stage/README.txt"
-    cp assets/icons/jellyfin.png assets/icons/seerr.png assets/icons/gear.png "$stage/butterandjelly/icons/"
+    cp assets/icons/jellyfin.png assets/icons/seerr.png \
+       assets/icons/menu.png assets/icons/tomato.png \
+       "$stage/butterandjelly/icons/"
     cp packaging/server.txt.example packaging/seerr.txt.example "$stage/butterandjelly/"
     (cd "$OUT" && rm -f "butterandjelly-$VERSION-xbox.zip" &&
      zip -qr "butterandjelly-$VERSION-xbox.zip" "butterandjelly-$VERSION-xbox")
@@ -145,9 +152,13 @@ package_xenon() {
     rm -rf "$stage"; mkdir -p "$stage/butterandjelly/fonts" "$stage/butterandjelly/icons"
     cp default.xex "$stage/butterandjelly/"
     cp assets/fonts/NotoSans-*.ttf assets/fonts/input_xbox.ttf \
-       assets/fonts/OFL.txt assets/fonts/KENNEY-CC0.txt "$stage/butterandjelly/fonts/"
+       assets/fonts/MaterialIcons-Regular.ttf \
+       assets/fonts/OFL.txt assets/fonts/KENNEY-CC0.txt \
+       assets/fonts/MATERIAL-APACHE-2.0.txt "$stage/butterandjelly/fonts/"
     sed -e "s/@VERSION@/$VERSION/" packaging/README.xbox360.txt > "$stage/README.txt"
-    cp assets/icons/jellyfin.png assets/icons/seerr.png assets/icons/gear.png "$stage/butterandjelly/icons/"
+    cp assets/icons/jellyfin.png assets/icons/seerr.png \
+       assets/icons/menu.png assets/icons/tomato.png \
+       "$stage/butterandjelly/icons/"
     cp packaging/server.txt.example packaging/seerr.txt.example "$stage/butterandjelly/"
     (cd "$OUT" && rm -f "butterandjelly-$VERSION-xbox360.zip" &&
      zip -qr "butterandjelly-$VERSION-xbox360.zip" "butterandjelly-$VERSION-xbox360")
@@ -155,11 +166,81 @@ package_xenon() {
     echo "  $OUT/butterandjelly-$VERSION-xbox360.zip"
 }
 
+check_android() {
+    [ -n "$ANDROID_HOME" ] || ANDROID_HOME=/opt/homebrew/share/android-commandlinetools
+    [ -d "$ANDROID_HOME/platforms/android-36" ] || die "No Android 36 platform.
+Play requires apps to target API 36:
+  sdkmanager 'platforms;android-36' 'build-tools;36.0.0'"
+    [ -d "$ANDROID_HOME/ndk" ] || die "No Android NDK under $ANDROID_HOME/ndk.
+Install the command line tools and the NDK, then set ANDROID_HOME:
+  brew install --cask android-commandlinetools
+  sdkmanager 'platforms;android-36' 'build-tools;36.0.0' 'ndk;27.2.12479018'"
+    [ -d "$ROOT/third_party/SDL2-android/src" ] || die "SDL2 is not vendored at
+  $ROOT/third_party/SDL2-android"
+    echo "sdk.dir=$ANDROID_HOME" > "$ROOT/android/local.properties"
+}
+
+build_android() {
+    check_android
+    echo "Building for Android"
+    (cd "$ROOT/android" && ./gradlew --quiet assembleDebug)
+    mkdir -p "$OUT"
+    cp android/app/build/outputs/apk/debug/app-debug.apk \
+       "$OUT/butterandjelly-$VERSION-android.apk"
+    echo "  $OUT/butterandjelly-$VERSION-android.apk"
+}
+
+# Play takes a bundle rather than an APK, and will not take an unsigned one.
+# Both release targets need the upload key, and neither should get halfway
+# through a build before saying so.
+check_android_signing() {
+    [ -f "$ROOT/android/keystore.properties" ] || die \
+"No signing key. Create one, then write android/keystore.properties:
+
+  keytool -genkey -v -keystore ~/butterandjelly-upload.jks \\
+      -alias upload -keyalg RSA -keysize 2048 -validity 10000
+
+  storeFile=/Users/you/butterandjelly-upload.jks
+  storePassword=...
+  keyAlias=upload
+  keyPassword=...
+
+Keep the keystore somewhere backed up and out of this repository."
+}
+
+build_android_release() {
+    check_android
+    check_android_signing
+    echo "Building the Android release bundle"
+    (cd "$ROOT/android" && ./gradlew --quiet bundleRelease)
+    mkdir -p "$OUT"
+    cp android/app/build/outputs/bundle/release/app-release.aab \
+       "$OUT/butterandjelly-$VERSION.aab"
+    echo "  $OUT/butterandjelly-$VERSION.aab"
+}
+
+# The same build as the bundle, packaged so it can be handed to somebody
+# directly. Every architecture in one file, because whoever is sideloading it
+# should not have to know which one their phone is.
+build_android_apk() {
+    check_android
+    check_android_signing
+    echo "Building the Android release APK"
+    (cd "$ROOT/android" && ./gradlew --quiet assembleRelease)
+    mkdir -p "$OUT"
+    cp android/app/build/outputs/apk/release/app-release.apk \
+       "$OUT/butterandjelly-$VERSION.apk"
+    echo "  $OUT/butterandjelly-$VERSION.apk"
+}
+
 case "${1:-all}" in
     wiiu)   build_wiiu ;;
+    android|bionic) build_android ;;
+    android-release) build_android_release ;;
+    android-apk) build_android_apk ;;
     xenon|xbox360|360) build_xenon ;;
     xbox|ogxbox) build_xbox ;;
-    clean)  rm -rf build dist bin default.xex; find src third_party -name '*.o' -delete 2>/dev/null || true; find src third_party -name '*.d' -delete 2>/dev/null || true; rm -f "$ROOT/.build-target"; echo "cleaned" ;;
+    clean)  rm -rf build build-android dist bin default.xex android/build android/app/build android/app/.cxx; find src third_party -name '*.o' -delete 2>/dev/null || true; find src third_party -name '*.d' -delete 2>/dev/null || true; rm -f "$ROOT/.build-target"; echo "cleaned" ;;
     all)    build_wiiu; build_xenon; build_xbox ;;
-    *)      die "usage: build.sh [wiiu|xenon|xbox|clean|all]" ;;
+    *)      die "usage: build.sh [wiiu|xenon|xbox|android|android-release|android-apk|clean|all]" ;;
 esac

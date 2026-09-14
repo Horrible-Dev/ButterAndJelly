@@ -47,14 +47,27 @@ void Settings::load()
     else if (mode == "gamepad") display = Display::GamepadOnly;
     else                        display = Display::TvAndGamepad;
 
-    const int height = doc["playbackHeight"].asInt(720);
-    if (height >= 240 && height <= 1080) playbackHeight = height;
+    // 0 is the direct option, not an out of range height.
+    const int height = doc["playbackHeight"].asInt(BJ_DEFAULT_PLAYBACK_HEIGHT);
+    if (height == 0 || (height >= 240 && height <= 4320)) playbackHeight = height;
 
     const int w = doc["windowWidth"].asInt(0);
     const int h = doc["windowHeight"].asInt(0);
     if (w >= 640 && h >= 480) { windowWidth = w; windowHeight = h; }
+    windowX = doc["windowX"].asInt(0);
+    windowY = doc["windowY"].asInt(0);
     fullscreen = doc["fullscreen"].asInt(0) != 0;
-    requestServerElsewhere = doc["requestServerElsewhere"].asInt(0) != 0;
+    {
+        // "requestServerElsewhere" is what older builds wrote. A 1 there
+        // meant a Seerr account of its own, which is Manual now.
+        const std::string mode = doc["requestSetup"].asString();
+        if      (mode == "paired") requestSetup = RequestSetup::Paired;
+        else if (mode == "manual") requestSetup = RequestSetup::Manual;
+        else if (mode == "auto")   requestSetup = RequestSetup::Automatic;
+        else requestSetup = doc["requestServerElsewhere"].asInt(0) != 0
+                          ? RequestSetup::Manual : RequestSetup::Automatic;
+    }
+    videoAudioWhenLocked = doc["videoAudioWhenLocked"].asInt(0) != 0;
     diagnostics = doc["diagnostics"].asInt(0) != 0;
 
     const int vbr = doc["videoBitrate"].asInt(0);
@@ -80,16 +93,19 @@ void Settings::save() const
     std::fprintf(fp,
         "{\n  \"display\": \"%s\",\n  \"playbackHeight\": %d,\n"
         "  \"windowWidth\": %d,\n  \"windowHeight\": %d,\n"
-        "  \"fullscreen\": %d,\n  \"requestServerElsewhere\": %d,\n"
+        "  \"windowX\": %d,\n  \"windowY\": %d,\n"
+        "  \"fullscreen\": %d,\n  \"requestSetup\": \"%s\",\n"
         "  \"videoBitrate\": %d,\n  \"maxFramerate\": %d,\n"
         "  \"audioFormat\": \"%s\",\n  \"audioBitrate\": %d,\n"
+        "  \"videoAudioWhenLocked\": %d,\n"
         "  \"diagnostics\": %d\n}\n",
         DisplayName(display), playbackHeight,
-        windowWidth, windowHeight, fullscreen ? 1 : 0,
-        requestServerElsewhere ? 1 : 0,
+        windowWidth, windowHeight, windowX, windowY, fullscreen ? 1 : 0,
+        requestSetup == RequestSetup::Manual ? "manual"
+            : requestSetup == RequestSetup::Paired ? "paired" : "auto",
         videoBitrate, maxFramerate,
         audioFormat == AudioFormat::Aac ? "aac"
       : audioFormat == AudioFormat::Mp3 ? "mp3" : "auto",
-        audioBitrate, diagnostics ? 1 : 0);
+        audioBitrate, videoAudioWhenLocked ? 1 : 0, diagnostics ? 1 : 0);
     std::fclose(fp);
 }

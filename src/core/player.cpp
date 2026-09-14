@@ -45,8 +45,10 @@ Player::~Player()
 
 void Player::resetForOpen(double startSeconds)
 {
-    stopping_ = false;
-    paused_   = false;
+    stopping_    = false;
+    paused_      = false;
+    audioOnly_   = false;
+    videoWanted_ = true;
     decoded_  = 0;
     dropped_  = 0;
     basePts_  = -1;
@@ -75,6 +77,192 @@ void Player::resetForOpen(double startSeconds)
 }
 
 // The player only needs somewhere to fetch segments from.
+bool Player::openAudio(JellyfinClient& client, const std::string& itemId,
+                       double durationSeconds, std::string& error)
+{
+    close();
+
+    const std::string url = client.audioStreamUrl(itemId);
+    if (url.empty()) { error = "Could not build a stream URL"; return false; }
+
+    client_ = &client;
+    resetForOpen(0.0);
+    audioOnly_ = true;
+    {
+        bj::ScopedLock lock(audioMutex_);
+        audioDuration_   = durationSeconds;
+        audioBase_       = 0.0;
+        audioSeekTo_     = -1.0;
+        audioTotalBytes_ = 0;
+    }
+
+    downloader_ = bj::Thread([this, url] { audioThread(url); }, "bj-music");
+    return true;
+}
+
+// Asks the fetch to start again somewhere else. Where the whole length is
+// known this is a byte offset into a file the server is already handing over
+// untouched, so it costs a seek on a disk rather than an encoder.
+void Player::seekAudio(double seconds)
+{
+    if (!audioOnly_.load()) return;
+    bj::ScopedLock lock(audioMutex_);
+    if (audioDuration_ <= 0.0 || audioTotalBytes_ <= 0) return;
+
+    if (seconds < 0.0) seconds = 0.0;
+    if (seconds > audioDuration_ - 1.0) seconds = audioDuration_ - 1.0;
+    audioSeekTo_ = seconds;
+}
+
+bool Player::seekPending() const
+{
+    bj::ScopedLock lock(audioMutex_);
+    return audioSeekTo_ >= 0.0;
+}
+
+bool Player::audioSeekable() const
+{
+    bj::ScopedLock lock(audioMutex_);
+    return audioTotalBytes_ > 0;
+}
+
+// One HTTP GET, decoded as it arrives. No demuxer: the decoders behind
+// Mp3Decoder find their own frame boundaries in whatever the network hands
+// over. Seeking starts a new fetch from a byte offset.
+void Player::audioThread(std::string url)
+{
+    long long from = 0;
+    for (;;) {
+        if (stopping_) return;
+        if (!audioFetch(url, from)) return;
+
+        bj::ScopedLock lock(audioMutex_);
+        if (audioSeekTo_ < 0.0) break;
+
+        // Where in the file that moment lives. Constant bitrate makes this
+        // exact and variable bitrate makes it close, which is what every
+        // player that seeks a plain file does.
+        from = (long long)(audioTotalBytes_ * (audioSeekTo_ / audioDuration_));
+        if (from < 0) from = 0;
+        if (from >= audioTotalBytes_) {
+            from = audioTotalBytes_ > 1 ? audioTotalBytes_ - 1 : 0;
+        }
+        audioBase_   = audioSeekTo_;
+        audioSeekTo_ = -1.0;
+    }
+
+    // Let what is already queued finish before saying so.
+    for (;;) {
+        if (stopping_) return;
+        double left = 0.0;
+        {
+            bj::ScopedLock lock(audioMutex_);
+            left = audio_.isOpen() ? audio_.bufferedSeconds() : 0.0;
+        }
+        if (left <= 0.05) break;
+        bj::SleepMs(100);
+    }
+    state_ = State::Ended;
+}
+
+bool Player::audioFetch(const std::string& url, long long from)
+{
+    std::string error;
+    // Always MP3: the request names one container and one codec, so what
+    // comes back is either the file as it stands or a conversion to it.
+    // Whatever this build would otherwise prefer does not come into it.
+    if (!audioDecoder_.open(kStreamTypeMpeg1Audio, error)) {
+        setFailed(error.empty() ? "No audio decoder" : error);
+        return false;
+    }
+
+    {
+        bj::ScopedLock lock(audioMutex_);
+        if (audio_.isOpen()) audio_.flush();
+    }
+
+    auto onPcm = [&](const uint8_t* pcm, size_t bytes) {
+        bj::ScopedLock lock(audioMutex_);
+        if (!audio_.isOpen()) {
+            if (!audioDecoder_.formatKnown()) return;
+            std::string openError;
+            if (!audio_.open(audioDecoder_.sampleRate(),
+                             audioDecoder_.channels(), openError)) {
+                LOGF("[music] %s", openError.c_str());
+                return;
+            }
+            LOGF("[music] %d Hz, %d channel(s)", audioDecoder_.sampleRate(),
+                 audioDecoder_.channels());
+            // The device opens paused so video can pre-roll against it.
+            // There is no video here and nothing to wait for.
+            audio_.setPaused(false);
+            state_ = State::Playing;
+        }
+        audio_.queue(pcm, bytes);
+    };
+
+    // Enough of a head start that a stall on the network is not a gap in the
+    // sound, and little enough that pressing play feels immediate.
+    constexpr double kBufferSeconds = 6.0;
+
+    HttpHeaders headers;
+    if (from > 0) {
+        headers.push_back({ "Range", "bytes=" + bj::ToString((long long)from) + "-" });
+    }
+
+    bool logged = false;   // the first four bytes, once, to name the container
+    bool moved  = false;
+    HttpResponse response = Http::GetStreaming(url, [&](const uint8_t* data,
+                                                        size_t length) {
+        if (stopping_) return false;
+        if (seekPending()) { moved = true; return false; }
+        if (!logged && length >= 4) {
+            logged = true;
+            LOGV("[music] stream opens %02X %02X %02X %02X", data[0], data[1],
+                 data[2], data[3]);
+        }
+
+        audioDecoder_.decode(data, length, onPcm);
+
+        // Reading faster than playing is what fills the buffer; past a few
+        // seconds ahead, wait rather than hold the whole track in memory.
+        for (;;) {
+            if (stopping_) return false;
+            if (seekPending()) { moved = true; return false; }
+            double ahead = 0.0;
+            {
+                bj::ScopedLock lock(audioMutex_);
+                ahead = audio_.isOpen() ? audio_.bufferedSeconds() : 0.0;
+            }
+            if (ahead < kBufferSeconds) break;
+            bj::SleepMs(100);
+        }
+        return true;
+    }, headers, [this, from](long long length) {
+        // Only the first pass sees the whole length; a range answers with
+        // what is left of it, which is not what a position maps onto.
+        if (from != 0 || length <= 0) return;
+        bj::ScopedLock lock(audioMutex_);
+        audioTotalBytes_ = length;
+    });
+
+    if (stopping_) return false;
+    if (moved) return true;
+
+    if (!response.ok() && response.status != 0) {
+        setFailed("The server would not send this track");
+        return false;
+    }
+    {
+        bj::ScopedLock lock(audioMutex_);
+        if (!audio_.isOpen()) {
+            setFailed("Nothing in this track would decode");
+            return false;
+        }
+    }
+    return true;
+}
+
 bool Player::openUrl(const std::string& masterUrl, double startSeconds,
                      std::string& error)
 {
@@ -206,6 +394,13 @@ void Player::downloadThread(JellyfinClient* client, std::string itemId,
          plan.width, plan.height, plan.videoCodec.c_str(),
          plan.videoProfile.c_str(), plan.videoLevel,
          bj::ToString(plan.displayAspect, 3).c_str());
+    // Whether the server would have handed the file over untouched is the
+    // first thing to know when someone asks why their machine is transcoding.
+    const std::string ceiling = maxHeight > 0 ? bj::ToString(maxHeight) + "p"
+                                              : "the source";
+    LOGF("[player] %s, asking for %s",
+         plan.directPlay ? "server says direct play" : "server will transcode",
+         ceiling.c_str());
 
     const std::string masterUrl = client->videoHlsUrl(plan, maxHeight);
     streamFrom(masterUrl, startSeconds);
@@ -237,6 +432,9 @@ void Player::streamFrom(const std::string& masterUrl, double startSeconds)
     if (stopping_) return;
     if (!loaded) { setFailed(error); return; }
     duration_ = playlist.totalDuration();
+    LOGV("[hls] %lu segments over %ss",
+         (unsigned long)playlist.segments().size(),
+         bj::ToString(duration_, 0).c_str());
 
     // Seek by choosing a segment rather than with startTimeTicks: the server
     // still numbers the playlist from zero, so the offset does not move it.
@@ -327,7 +525,7 @@ void Player::streamFrom(const std::string& masterUrl, double startSeconds)
         // one takes longer than the video it contains, the limit is here:
         // either the console's own network throughput or its CPU.
         if (fetchMs > 0) {
-            LOGF("[net] segment %ss of video, %lu KB in %lums (%s Mbit/s, %sx realtime)",
+            LOGV("[net] segment %ss of video, %lu KB in %lums (%s Mbit/s, %sx realtime)",
                  bj::ToString(segment.duration, 1).c_str(),
                  (unsigned long)(data.size() / 1024),
                  (unsigned long)fetchMs,
@@ -371,10 +569,11 @@ void Player::streamFrom(const std::string& masterUrl, double startSeconds)
 
 void Player::decodeThread()
 {
+    // Opened on the first packet, because which codec the server settled on
+    // is something the program map says and the request does not.
     std::unique_ptr<VideoDecoder> decoder = VideoDecoder::Create();
-    std::string error;
-    if (!decoder->open(1920, 1080, error)) { setFailed(error); return; }
-    LOGF("[player] decoder: %s", decoder->name());
+    int  openedVideoType = -1;
+    bool videoUsable     = true;
 
     state_ = State::Buffering;
 
@@ -393,7 +592,7 @@ void Player::decodeThread()
                 ptsBackwards_.fetch_add(1);
             }
             if (ptsLogged_ < 6) {
-                LOGF("[player] frame %d pts %s (delta %s)", ptsLogged_,
+                LOGV("[player] frame %d pts %s (delta %s)", ptsLogged_,
                      bj::ToString((long long)view.pts).c_str(),
                      bj::ToString(lastSeenPts_ == INT64_MIN
                                       ? 0LL : (long long)(view.pts - lastSeenPts_)).c_str());
@@ -404,14 +603,11 @@ void Player::decodeThread()
 
         pushFrame(view);
     };
-    std::string audioError;
-    const bool audioReady = audioDecoder_.open(audioError);
-    if (!audioReady) {
-        // Not fatal: a silent film beats no film.
-        LOGF("[audio] unavailable, playing without sound: %s", audioError.c_str());
-    } else {
-        LOGF("[audio] decoder open, waiting for a stream");
-    }
+    // Opened on the first packet rather than here: the demuxer reads the
+    // stream type out of the program map, and opening blind picks whichever
+    // codec this build prefers whatever the server actually sent.
+    int  openedStreamType = -1;
+    bool audioUsable = true;
 
     // Counted so the log can distinguish "no audio arrived" from "audio
     // arrived and would not decode".
@@ -437,6 +633,23 @@ void Player::decodeThread()
 
     auto onSample = [&](const TsSample& sample) {
         if (sample.video) {
+            if (openedVideoType != (int)sample.streamType) {
+                openedVideoType = (int)sample.streamType;
+                decoder->close();
+                std::string videoError;
+                videoUsable = decoder->open(sample.streamType,
+                                            BJ_DECODE_MAX_WIDTH,
+                                            BJ_DECODE_MAX_HEIGHT, videoError);
+                if (videoUsable) {
+                    LOGF("[player] decoder: %s", decoder->name());
+                } else {
+                    LOGF("[player] stream type 0x%02X will not decode: %s",
+                         sample.streamType, videoError.c_str());
+                    setFailed(videoError);
+                }
+            }
+            if (!videoUsable) return;
+
             const uint64_t start = Platform::NowMs();
             decoder->decode(sample.data.data(), sample.data.size(),
                             sample.pts, onFrame);
@@ -455,13 +668,27 @@ void Player::decodeThread()
             audioClockReady_.store(true);
             LOGF("[audio] clock starts at pts %s", bj::ToString((long long)sample.pts).c_str());
         }
+        if (openedStreamType != (int)sample.streamType) {
+            openedStreamType = (int)sample.streamType;
+            std::string audioError;
+            audioUsable = audioDecoder_.open(sample.streamType, audioError);
+            if (audioUsable) {
+                LOGF("[audio] decoding stream type 0x%02X", sample.streamType);
+            } else {
+                // Not fatal: a silent film beats no film.
+                LOGF("[audio] stream type 0x%02X will not decode: %s",
+                     sample.streamType, audioError.c_str());
+            }
+        }
+        if (!audioUsable) return;
+
         ++audioSamples;
         audioBytes += sample.data.size();
         audioDecoder_.decode(sample.data.data(), sample.data.size(), onPcm);
 
         if (!audioReported && audioSamples >= 40) {
             audioReported = true;
-            LOGF("[audio] %lu packets, %lu KB fed, %lu KB of PCM out",
+            LOGV("[audio] %lu packets, %lu KB fed, %lu KB of PCM out",
                  (unsigned long)audioSamples, (unsigned long)(audioBytes / 1024),
                  (unsigned long)(pcmBytes / 1024));
         }
@@ -490,7 +717,7 @@ void Player::decodeThread()
         // conceals as blocks of flat color.
         const uint64_t droppedNow = demux.packetsDropped();
         if (droppedNow != lastPacketsDropped) {
-            LOGF("[demux] %lu transport packet(s) dropped (%lu total)",
+            LOGV("[demux] %lu transport packet(s) dropped (%lu total)",
                  (unsigned long)(droppedNow - lastPacketsDropped),
                  (unsigned long)droppedNow);
             lastPacketsDropped = droppedNow;
@@ -498,7 +725,7 @@ void Player::decodeThread()
 
         if (!tablesReported_ && demux.tablesReady()) {
             tablesReported_ = true;
-            LOGF("[demux] video pid %d type 0x%02X, audio pid %d type 0x%02X",
+            LOGV("[demux] video pid %d type 0x%02X, audio pid %d type 0x%02X",
                  demux.videoPid(), demux.videoStreamType(),
                  demux.audioPid(), demux.audioStreamType());
             if (demux.audioPid() < 0) {
@@ -513,7 +740,7 @@ void Player::decodeThread()
     decoder->flush(onFrame);
 
     if (!stopping_) {
-        LOGF("[player] stream complete: %d decoded, %d dropped, "
+        LOGV("[player] stream complete: %d decoded, %d dropped, "
              "%d without a timestamp, %d arrived out of order, %d reordered",
              decoded_.load(), dropped_.load(),
              ptsMissing_.load(), ptsBackwards_.load(), reordered_.load());
@@ -523,6 +750,10 @@ void Player::decodeThread()
 
 void Player::pushFrame(const Nv12View& view)
 {
+    // Sound only. Decoding still happens, because H.264 needs every frame to
+    // make sense of the next one, but nothing is kept.
+    if (!videoWanted_.load()) return;
+
     // How many frames of this size fit the budget. Known only once a frame
     // has been seen, since it depends on what the server actually sent.
     const size_t frameBytes =
@@ -533,7 +764,7 @@ void Player::pushFrame(const Nv12View& view)
         if (limit > kMaxQueuedFrames) limit = kMaxQueuedFrames;
         queueLimit_ = limit;
         framesBeforeStart_ = std::max(kMinFramesBeforeStart, limit / 3);
-        LOGF("[player] %lu frame queue at %s MB each, %s MB total",
+        LOGV("[player] %lu frame queue at %s MB each, %s MB total",
              (unsigned long)queueLimit_,
              bj::ToString((double)frameBytes / 1e6, 2).c_str(),
              bj::ToString((double)(queueLimit_ * frameBytes) / 1e6, 0).c_str());
@@ -603,7 +834,7 @@ bool Player::nextFrame(Nv12Frame& out)
             bj::ScopedLock audioLock(audioMutex_);
             audio_.setPaused(false);
         }
-        LOGF("[player] starting playback at video pts %s",
+        LOGV("[player] starting playback at video pts %s",
              bj::ToString((long long)basePts_).c_str());
     } else if (current != State::Playing && current != State::Ended) {
         return false;
@@ -690,6 +921,14 @@ void Player::setPaused(bool paused)
 
 double Player::positionSeconds() const
 {
+    if (audioOnly_.load()) {
+        // What the device has actually played since the fetch began, plus
+        // wherever in the track that was. There are no frame timestamps to
+        // count here, so this is the only honest answer.
+        bj::ScopedLock lock(audioMutex_);
+        if (audioSeekTo_ >= 0.0) return audioSeekTo_;
+        return audioBase_ + (audio_.isOpen() ? audio_.playedSeconds() : 0.0);
+    }
     if (state_.load() != State::Playing && state_.load() != State::Paused) return 0.0;
     const uint64_t now = (pausedAtMs_ >= 0) ? (uint64_t)pausedAtMs_ : Platform::NowMs();
     const int64_t elapsedMs = (int64_t)(now - clockStartMs_) - (int64_t)pausedTotalMs_;

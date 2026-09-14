@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "ui/art_cache.h"
 
+#include <cstdlib>
+
 #include <cstdint>
 
 #include "core/jellyfin.h"
@@ -79,6 +81,23 @@ void ArtCache::evictIfFull()
     }
 }
 
+std::string ArtCache::cachedFile(const std::string& itemId,
+                                 const std::string& primaryTag,
+                                 int targetWidth, int targetHeight) const
+{
+    if (itemId.empty()) return std::string();
+
+    int width  = (int)(targetWidth  * pixelScale_ + 0.5f);
+    int height = (int)(targetHeight * pixelScale_ + 0.5f);
+    if (BJ_ART_MAX_WIDTH > 0 && width > BJ_ART_MAX_WIDTH) {
+        height = height * BJ_ART_MAX_WIDTH / width;
+        width  = BJ_ART_MAX_WIDTH;
+    }
+
+    const std::string path = diskPath(cacheKey(itemId, primaryTag, width, height));
+    return Platform::FileExists(path) ? path : std::string();
+}
+
 SDL_Texture* ArtCache::get(const std::string& itemId,
                            const std::string& primaryTag,
                            int targetWidth,
@@ -86,6 +105,9 @@ SDL_Texture* ArtCache::get(const std::string& itemId,
                            const std::string& absoluteUrl)
 {
     if (itemId.empty()) return nullptr;
+
+    targetWidth  = (int)(targetWidth  * pixelScale_ + 0.5f);
+    targetHeight = (int)(targetHeight * pixelScale_ + 0.5f);
 
     // A machine that cannot hold a texture the size of the tile asks for a
     // smaller picture and lets the GPU scale it up.
@@ -141,6 +163,7 @@ SDL_Texture* ArtCache::get(const std::string& itemId,
         return nullptr;
     }
 
+    LOGV("[art] fetching %s", Log::Redact(url).c_str());
     pool_.submit([this, key, url, path] {
         const bool ok = Http::GetToFile(url, path);
         // Quitting cancels transfers in flight, which is not a failure.
@@ -178,7 +201,22 @@ void ArtCache::processCompleted(int budget)
             continue;
         }
 
-        SDL_Texture* tex = Image::LoadTexture(renderer_, diskPath(key));
+        // The key carries the size it was asked for, so a picture that
+        // arrived larger than the tile is averaged down before it becomes a
+        // texture rather than being squeezed by the sampler every frame.
+        int wantW = 0, wantH = 0;
+        {
+            const size_t under = key.rfind('_');
+            const size_t ex = (under == std::string::npos)
+                            ? std::string::npos : key.find('x', under);
+            if (ex != std::string::npos) {
+                wantW = (int)bj::ParseDigits(key.substr(under + 1, ex - under - 1));
+                wantH = (int)bj::ParseDigits(key.substr(ex + 1));
+            }
+        }
+
+        SDL_Texture* tex = Image::LoadTexture(renderer_, diskPath(key),
+                                              wantW, wantH);
         if (!tex && g_artLogRemaining > 0) {
             --g_artLogRemaining;
             LOGF("[art] %s downloaded but would not decode: %s",

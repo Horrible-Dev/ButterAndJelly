@@ -9,6 +9,7 @@
 #include "core/video_decoder.h"
 
 #include "core/log.h"
+#include "core/ts_demux.h"
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -23,20 +24,29 @@ class FfmpegDecoder final : public VideoDecoder {
 public:
     ~FfmpegDecoder() override { close(); }
 
-    bool open(int maxWidth, int maxHeight, std::string& error) override
+    bool open(int streamType, int maxWidth, int maxHeight,
+              std::string& error) override
     {
         (void)maxWidth;
         (void)maxHeight;
 
-        const AVCodec* codec = avcodec_find_decoder(AV_CODEC_ID_H264);
-        if (!codec) { error = "libavcodec has no H.264 decoder"; return false; }
+        const bool hevc = (streamType == kStreamTypeHevc);
+        name_ = hevc ? "libavcodec HEVC" : "libavcodec H.264";
+
+        const AVCodec* codec =
+            avcodec_find_decoder(hevc ? AV_CODEC_ID_HEVC : AV_CODEC_ID_H264);
+        if (!codec) {
+            error = std::string("libavcodec has no ") +
+                    (hevc ? "HEVC" : "H.264") + " decoder";
+            return false;
+        }
 
         context_ = avcodec_alloc_context3(codec);
         if (!context_) { error = "could not allocate a decoder context"; return false; }
 
         // Access units arrive whole from the demuxer, so no parser is needed.
         if (avcodec_open2(context_, codec, nullptr) < 0) {
-            error = "could not open the H.264 decoder";
+            error = "could not open the video decoder";
             close();
             return false;
         }
@@ -77,9 +87,10 @@ public:
         drain(onFrame);
     }
 
-    const char* name() const override { return "libavcodec"; }
+    const char* name() const override { return name_; }
 
 private:
+    const char* name_ = "libavcodec";
     void drain(const FrameFn& onFrame)
     {
         while (avcodec_receive_frame(context_, frame_) == 0) {

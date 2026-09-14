@@ -161,6 +161,8 @@ uint64_t NowMs()
     return (uint64_t)GetTickCount();
 }
 
+const char* NetworkFault() { return ""; }
+
 uint32_t LocalIPv4()
 {
     Init();
@@ -175,9 +177,20 @@ uint32_t LocalIPv4()
 // 100Mbit wired, so the link is never the limit.
 uint32_t LinkBitrateCeiling() { return 0; }
 
+void SetOrientation(Orientation) {}   // one screen, fixed
+
+// Nothing outside the app to tell, and nowhere for it to keep playing.
+void NowPlaying(const std::string&, const std::string&, const std::string&,
+                double, const std::string&) {}
+void PlaybackState(bool, double) {}
+void PlaybackStopped() {}
+Transport TakeTransport() { return Transport::None; }
+double TakeSeekRequest() { return -1.0; }
+void SetImmersive(bool) {}   // already the whole screen
+
 void LogVideoCapabilities()
 {
-    LOGF("[video] software decode, 480p ceiling");
+    LOGV("[video] software decode, 480p ceiling");
 }
 
 }  // namespace Platform

@@ -1,8 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "core/jellyfin.h"
 
+#include "core/profile.h"
+#include "core/seerr.h"   // SeerrItemId: an outside title is identified the same way
+
 #include "core/features.h"
 #include "core/http.h"
+#include "core/log.h"
 #include "core/json.h"
 #include "core/platform.h"
 #include "core/text.h"
@@ -20,7 +24,7 @@ std::string BuildAuthHeader(const std::string& deviceId,
                             const std::string& token)
 {
     std::string h = "MediaBrowser Client=\"";
-    h += kAppName;
+    h += kAppTitle;
     h += "\", Device=\"";
     h += kPlatformLongName;
     h += "\", DeviceId=\"";
@@ -157,6 +161,18 @@ JfItem ParseItem(const JsonValue& obj)
     it.parentIndexNumber = obj.num("ParentIndexNumber");
     it.isFolder       = obj.flag("IsFolder");
     it.primaryTag     = obj["ImageTags"].str("Primary");
+    it.logoTag        = obj["ImageTags"].str("Logo");
+    // An array of tags rather than one: the first is the one every other
+    // client shows.
+    if (obj["BackdropImageTags"].size() > 0) {
+        it.backdropTag = obj["BackdropImageTags"].at(0).asString();
+    }
+    it.parentArtId  = obj.str("ParentBackdropItemId");
+    it.parentLogoId = obj.str("ParentLogoItemId");
+    it.parentLogoTag = obj.str("ParentLogoImageTag");
+    if (obj["ParentBackdropImageTags"].size() > 0) {
+        it.parentBackdropTag = obj["ParentBackdropImageTags"].at(0).asString();
+    }
     // RunTimeTicks overflows a 32-bit int for anything over ~3.5 minutes,
     // so read it as a double and widen rather than going through asInt.
     it.runTimeTicks   = (int64_t)obj["RunTimeTicks"].asDouble(0.0);
@@ -177,6 +193,29 @@ JfItem ParseItem(const JsonValue& obj)
     it.mediaSourceCount = obj.num("MediaSourceCount");
     it.genres          = JoinNames(obj["Genres"]);
     it.studios         = JoinNames(obj["Studios"]);
+    it.tags            = JoinNames(obj["Tags"]);
+
+    it.endDate = obj.str("EndDate");
+
+    // Written by whatever scraped the library, and the only handle this
+    // client has for asking anyone else about something it owns.
+    const JsonValue ids = obj["ProviderIds"];
+    if (ids.valid()) {
+        it.tmdbId = ids.str("Tmdb");
+        it.imdbId = ids.str("Imdb");
+    }
+
+    for (const JsonValue& trailer : obj["RemoteTrailers"].items()) {
+        const std::string url = trailer.str("Url");
+        if (!url.empty()) { it.trailerUrl = url; break; }
+    }
+
+    for (const JsonValue& link : obj["ExternalUrls"].items()) {
+        JfLink out;
+        out.name = link.str("Name");
+        out.url  = link.str("Url");
+        if (!out.name.empty() && !out.url.empty()) it.links.push_back(out);
+    }
 
     for (const JsonValue& chapter : obj["Chapters"].items()) {
         JfChapter ch;
@@ -358,27 +397,178 @@ std::string JellyfinClient::getJson(const std::string& path,
     return r.body;
 }
 
+bool JellyfinClient::sessionValid()
+{
+    if (serverUrl_.empty() || accessToken_.empty()) return false;
+    HttpResponse r = Http::Get(apiUrl("/Users/Me"), HeadersFor(authHeaderValue()));
+    if (r.status == 401 || r.status == 403) return false;
+    // A server that cannot be reached at all is not the same as one that has
+    // forgotten the session, and dropping the token for a flaky network
+    // would mean signing in again every time the wifi hiccups.
+    return r.ok() || r.status == 0;
+}
+
 // --------------------------------------------------------------------- ping
 
 bool JellyfinClient::ping(std::string& serverNameOut, std::string& error)
 {
     if (serverUrl_.empty()) { error = "No server address"; return false; }
 
-    HttpResponse r = Http::Get(apiUrl("/System/Info/Public"),
-                               HeadersFor(authHeaderValue()));
+    const std::string asked = apiUrl("/System/Info/Public");
+    HttpResponse r = Http::Get(asked, HeadersFor(authHeaderValue()));
     if (!r.ok()) {
         error = r.error.empty() ? "Could not reach that address" : r.error;
         return false;
+    }
+
+    // A server behind a plain-to-TLS redirect answers here perfectly well
+    // and then refuses every sign in, because a redirected POST arrives as a
+    // GET with no body. It has just told us where it really lives, so move
+    // there rather than keep knocking on the door it forwards from.
+    const std::string tail = "/System/Info/Public";
+    if (r.effectiveUrl.size() > tail.size() && r.effectiveUrl != asked &&
+        r.effectiveUrl.compare(r.effectiveUrl.size() - tail.size(),
+                               tail.size(), tail) == 0) {
+        const std::string moved =
+            r.effectiveUrl.substr(0, r.effectiveUrl.size() - tail.size());
+        if (moved != serverUrl_) {
+            LOGF("[auth] %s redirects to %s, following it",
+                 serverUrl_.c_str(), moved.c_str());
+            serverUrl_ = moved;
+        }
     }
     JsonDoc doc(r.body);
     if (!doc.valid()) { error = "That address is not a Jellyfin server"; return false; }
 
     serverNameOut = doc["ServerName"].asString();
     if (serverNameOut.empty()) serverNameOut = "Jellyfin";
+    serverName_ = serverNameOut;
     return true;
 }
 
+// ------------------------------------------------------------------ servers
+
+std::vector<JfSavedServer> JellyfinClient::savedServers()
+{
+    // Servers belong to whoever is using the app, so the list lives in their
+    // profile. This name stays because it is what the rest of the client
+    // asks, and because a server is still the only thing it asks for.
+    return Profiles::Current().servers;
+}
+
+namespace {
+
+// Applied to the profile inside Profiles::Update, which is the only place
+// that writes the file.
+struct ServerEdit {
+    const JfSavedServer* remember;
+    const std::string*   forget;
+    // Clears the account off a server without removing the server.
+    const std::string*   signOut = nullptr;
+};
+
+void ApplyServerEdit(Profile& profile, void* context)
+{
+    ServerEdit* edit = (ServerEdit*)context;
+    std::vector<JfSavedServer>& servers = profile.servers;
+
+    if (edit->signOut) {
+        for (size_t i = 0; i < servers.size(); ++i) {
+            if (servers[i].url != *edit->signOut) continue;
+            servers[i].userName.clear();
+            return;
+        }
+        // Not on the list, which means signing out of something that was
+        // never kept. Keep it now, minus the account.
+        JfSavedServer entry;
+        entry.url = *edit->signOut;
+        entry.endpoints.push_back(entry.url);
+        servers.insert(servers.begin(), entry);
+        return;
+    }
+
+    if (edit->forget) {
+        for (size_t i = 0; i < servers.size(); ++i) {
+            if (servers[i].url != *edit->forget) continue;
+            servers.erase(servers.begin() + (long)i);
+            break;
+        }
+        return;
+    }
+
+    const JfSavedServer& server = *edit->remember;
+
+    // Moved to the front rather than appended, so the list reads as most
+    // recently used and the one someone wants is the one under the thumb.
+    for (size_t i = 0; i < servers.size(); ++i) {
+        if (servers[i].url != server.url) continue;
+        // A blank field means "no news", not "forget what you knew": most
+        // callers only have the one or two things they just learned.
+        JfSavedServer merged = server;
+        const JfSavedServer& had = servers[i];
+        if (merged.name.empty())      merged.name      = had.name;
+        if (merged.userName.empty())  merged.userName  = had.userName;
+        if (merged.label.empty())     merged.label     = had.label;
+        if (merged.seerrUrl.empty())  merged.seerrUrl  = had.seerrUrl;
+        if (merged.face == 0)         merged.face      = had.face;
+        if (merged.tint == 0)         merged.tint      = had.tint;
+        if (merged.seerrSetup == 0)   merged.seerrSetup = had.seerrSetup;
+
+        // Every address either of them knows, in the order they were
+        // learned, with the one that just answered at the front.
+        merged.endpoints = server.endpoints;
+        if (merged.endpoints.empty() && !merged.url.empty()) {
+            merged.endpoints.push_back(merged.url);
+        }
+        for (size_t e = 0; e < had.endpoints.size(); ++e) {
+            bool known = false;
+            for (size_t k = 0; k < merged.endpoints.size(); ++k) {
+                if (merged.endpoints[k] == had.endpoints[e]) { known = true; break; }
+            }
+            if (!known) merged.endpoints.push_back(had.endpoints[e]);
+        }
+        servers.erase(servers.begin() + (long)i);
+        servers.insert(servers.begin(), merged);
+        return;
+    }
+
+    JfSavedServer fresh = server;
+    if (fresh.endpoints.empty() && !fresh.url.empty()) {
+        fresh.endpoints.push_back(fresh.url);
+    }
+    servers.insert(servers.begin(), fresh);
+}
+
+}  // namespace
+
+void JellyfinClient::rememberServer(const JfSavedServer& server)
+{
+    if (server.url.empty()) return;
+    ServerEdit edit = { &server, nullptr };
+    Profiles::Update(ApplyServerEdit, &edit);
+}
+
+void JellyfinClient::forgetServer(const std::string& url)
+{
+    if (url.empty()) return;
+    ServerEdit edit = { nullptr, &url };
+    Profiles::Update(ApplyServerEdit, &edit);
+    std::remove(Platform::NativePath(SessionPathFor(url)).c_str());
+}
+
 // ------------------------------------------------------------ Quick Connect
+
+bool JellyfinClient::quickConnectEnabled()
+{
+    if (serverUrl_.empty()) return false;
+    HttpResponse r = Http::Get(apiUrl("/QuickConnect/Enabled"),
+                               HeadersFor(authHeaderValue()));
+    // An older server without the endpoint is not a server without the
+    // feature, so a 404 is taken as a yes and the code request finds out.
+    if (r.status == 404) return true;
+    if (!r.ok()) return false;
+    return r.body.find("true") != std::string::npos;
+}
 
 bool JellyfinClient::quickConnectStart(std::string& code, std::string& error)
 {
@@ -560,6 +750,12 @@ bool JellyfinClient::saveSession() const
         std::fclose(fp);
         wroteAny = true;
     }
+    // Signing in is the moment a server becomes one worth offering again.
+    JfSavedServer entry;
+    entry.url      = serverUrl_;
+    entry.name     = serverName_;
+    entry.userName = userName_;
+    rememberServer(entry);
     return wroteAny;
 }
 
@@ -631,6 +827,11 @@ void JellyfinClient::signOut()
     std::remove(Platform::NativePath(SessionPath()).c_str());
     if (!serverUrl_.empty()) {
         std::remove(Platform::NativePath(SessionPathFor(serverUrl_)).c_str());
+        // The server stays on the list. Signing out is finishing with an
+        // account, not with the machine it was on.
+        ServerEdit edit = { nullptr, nullptr };
+        edit.signOut = &serverUrl_;
+        Profiles::Update(ApplyServerEdit, &edit);
     }
 }
 
@@ -675,7 +876,10 @@ std::vector<JfItem> JellyfinClient::items(const JfQuery& q, std::string& error,
     qs += "&SortOrder=" + Http::UrlEncode(q.sortOrder);
     // ImageTags is what makes a cache-correct artwork URL possible.
     qs += "&Fields=Overview,ProductionYear,PrimaryImageAspectRatio";
-    if (!q.extraFields.empty()) qs += "," + Http::UrlEncode(q.extraFields);
+    // Not encoded: the commas separate field names rather than belonging to
+    // one, and a percent encoded comma makes the whole list a single field
+    // name the server does not recognize.
+    if (!q.extraFields.empty()) qs += "," + q.extraFields;
     qs += "&EnableImageTypes=Primary";
     qs += "&EnableUserData=true";
     if (!q.parentId.empty())         qs += "&ParentId=" + Http::UrlEncode(q.parentId);
@@ -690,6 +894,8 @@ std::vector<JfItem> JellyfinClient::items(const JfQuery& q, std::string& error,
     if (!q.studios.empty())          qs += "&Studios=" + Http::UrlEncode(q.studios);
     if (!q.nameStartsWith.empty())   qs += "&NameStartsWith=" + Http::UrlEncode(q.nameStartsWith);
     if (!q.mediaTypes.empty())       qs += "&MediaTypes=" + Http::UrlEncode(q.mediaTypes);
+    if (!q.albumArtistIds.empty())   qs += "&AlbumArtistIds=" + Http::UrlEncode(q.albumArtistIds);
+    if (!q.albumIds.empty())         qs += "&AlbumIds=" + Http::UrlEncode(q.albumIds);
     if (q.isFavorite >= 0) qs += std::string("&IsFavorite=") + (q.isFavorite ? "true" : "false");
     if (q.isPlayed   >= 0) qs += std::string("&IsPlayed=")   + (q.isPlayed   ? "true" : "false");
 
@@ -704,6 +910,10 @@ std::vector<JfItem> JellyfinClient::items(const JfQuery& q, std::string& error,
         JfItem it = ParseItem(obj);
         if (!it.id.empty()) out.push_back(it);
     }
+    // What came back, beside what was asked for. A filter the server quietly
+    // declined to apply looks exactly like a filter that matched everything,
+    // and without the count the difference is invisible in the log.
+    LOGV("[items] %lu of %d back", (unsigned long)out.size(), totalCount);
     return out;
 }
 
@@ -734,7 +944,8 @@ bool JellyfinClient::itemDetailsFull(const std::string& itemId,
 
     const std::string fields =
         "Overview,Genres,Studios,Taglines,ProductionYear,Chapters,People,"
-        "MediaSourceCount,ChildCount,ExternalUrls,RemoteTrailers";
+        "MediaSourceCount,ChildCount,ExternalUrls,RemoteTrailers,"
+        "ProviderIds,ParentBackdropItemId,ParentLogoItemId";
     const std::string body =
         getJson("/Items/" + Http::UrlEncode(itemId) + "?userId=" + Http::UrlEncode(userId_) +
                 "&fields=" + Http::UrlEncode(fields),
@@ -750,6 +961,7 @@ bool JellyfinClient::itemDetailsFull(const std::string& itemId,
 }
 
 bool JellyfinClient::filterOptions(const std::string& parentId,
+                                   const std::string& includeItemTypes,
                                    JfFilterOptions& out,
                                    std::string& error)
 {
@@ -757,6 +969,11 @@ bool JellyfinClient::filterOptions(const std::string& parentId,
 
     std::string path = "/Items/Filters2?userId=" + Http::UrlEncode(userId_);
     if (!parentId.empty()) path += "&parentId=" + Http::UrlEncode(parentId);
+    // Scoped, or the genres come back for every type in the library rather
+    // than for the one being browsed.
+    if (!includeItemTypes.empty()) {
+        path += "&includeItemTypes=" + Http::UrlEncode(includeItemTypes);
+    }
 
     const std::string body = getJson(path, "", error);
     if (body.empty()) return false;
@@ -807,6 +1024,9 @@ std::vector<JfItem> JellyfinClient::episodes(const std::string& seriesId,
     std::string path = "/Shows/" + Http::UrlEncode(seriesId) + "/Episodes"
                        "?userId=" + Http::UrlEncode(userId_) +
                        "&fields=Overview"
+                       // A series with gaps otherwise lists episodes that
+                       // have no file behind them and cannot be played.
+                       "&isMissing=false"
                        "&enableImageTypes=Primary";
     if (!seasonId.empty()) path += "&seasonId=" + Http::UrlEncode(seasonId);
 
@@ -826,41 +1046,161 @@ std::vector<JfItem> JellyfinClient::episodes(const std::string& seriesId,
 std::string JellyfinClient::imageUrl(const std::string& itemId,
                                      const std::string& primaryTag,
                                      int maxWidth,
-                                     int maxHeight) const
+                                     int maxHeight,
+                                     const char* imageType) const
 {
     if (itemId.empty() || serverUrl_.empty()) return "";
-    // fillWidth with fillHeight covers the box and crops the overflow, server
-    // side, with a proper resample.
+
+    const bool fill = (std::strcmp(imageType, "Primary") == 0);
     std::string u = serverUrl_ + "/Items/" + Http::UrlEncode(itemId) +
-                    "/Images/Primary?fillWidth=" + bj::ToString(maxWidth) +
-                    "&fillHeight=" + bj::ToString(maxHeight) +
-                    "&quality=90";
+                    "/Images/" + imageType;
+    // fillWidth with fillHeight covers the box and crops the overflow, server
+    // side, with a proper resample. A backdrop or a logo is asked for by
+    // maximum instead, so nothing is cropped off it.
+    u += fill ? "?fillWidth=" : "?maxWidth=";
+    u += bj::ToString(maxWidth);
+    u += fill ? "&fillHeight=" : "&maxHeight=";
+    u += bj::ToString(maxHeight);
+    u += "&quality=90";
     if (!primaryTag.empty()) u += "&tag=" + Http::UrlEncode(primaryTag);
     return u;
 }
 
-std::string JellyfinClient::audioPcmUrl(const std::string& itemId) const
+// --------------------------------------------------------------------- music
+
+std::string JellyfinClient::audioStreamUrl(const std::string& itemId) const
 {
     if (itemId.empty() || serverUrl_.empty() || accessToken_.empty()) return "";
-    // The console has no audio decoder we can rely on, so the server hands
-    // us finished PCM and we push the bytes straight at the mixer.
-    return serverUrl_ + "/Audio/" + Http::UrlEncode(itemId) + "/universal"
-           "?userId="   + Http::UrlEncode(userId_) +
-           "&deviceId=" + Http::UrlEncode(deviceId_) +
-           "&api_key="  + Http::UrlEncode(accessToken_) +
-           "&audioCodec=pcm"
-           "&container=wav"
-           "&transcodingContainer=wav"
-           "&transcodingProtocol=http"
-           "&maxAudioChannels=2"
-           "&maxStreamingBitrate=1536000";
+
+    // ApiKey, not api_key: the lower case spelling counts as legacy
+    // authorization, which Jellyfin 12 turns off by default and again on
+    // upgrade. A media URL is the only place a token rides a query string.
+    std::string url = serverUrl_ + "/Audio/" + Http::UrlEncode(itemId) +
+                      "/universal";
+    url += "?userId="   + Http::UrlEncode(userId_);
+    url += "&deviceId=" + Http::UrlEncode(deviceId_);
+    url += "&ApiKey="   + Http::UrlEncode(accessToken_);
+    url += "&container=" BJ_AUDIO_CONTAINERS;
+    url += "&audioCodec=mp3";
+    url += "&transcodingContainer=mp3";
+    url += "&transcodingProtocol=http";
+    url += "&maxAudioChannels=2";
+    if (BJ_MAX_BITRATE > 0) {
+        url += "&maxStreamingBitrate=" + bj::ToString(BJ_MAX_BITRATE);
+    }
+    LOGV("[music] stream url %s", Log::Redact(url).c_str());
+    return url;
 }
 
-std::string JellyfinClient::audioDirectUrl(const std::string& itemId) const
+std::vector<JellyfinClient::JfLyricLine>
+JellyfinClient::lyrics(const std::string& itemId)
 {
-    if (itemId.empty() || serverUrl_.empty() || accessToken_.empty()) return "";
-    return serverUrl_ + "/Audio/" + Http::UrlEncode(itemId) +
-           "/stream?static=true&api_key=" + Http::UrlEncode(accessToken_);
+    std::vector<JfLyricLine> out;
+    if (itemId.empty() || userId_.empty()) return out;
+
+    // Most tracks have none, and a 404 saying so is the normal answer.
+    std::string error;
+    const std::string body =
+        getJson("/Audio/" + Http::UrlEncode(itemId) + "/Lyrics", "", error);
+    if (body.empty()) return out;
+
+    JsonDoc doc(body);
+    for (const JsonValue& line : doc["Lyrics"].items()) {
+        JfLyricLine parsed;
+        parsed.text = line.str("Text");
+        // Ticks of 100 nanoseconds, the same unit as everything else here.
+        const double ticks = line["Start"].asDouble(-1.0);
+        if (ticks >= 0.0) parsed.start = ticks / 10000000.0;
+        out.push_back(parsed);
+    }
+    return out;
+}
+
+std::vector<JfItem> JellyfinClient::albumTracks(const std::string& albumId,
+                                                std::string& error)
+{
+    JfQuery query;
+    // By album rather than by parent. A parent query answers "what is filed
+    // under this", which for a library laid out as artist folders is every
+    // song the artist ever recorded. This asks for the record itself.
+    query.albumIds         = albumId;
+    query.includeItemTypes = "Audio";
+    query.recursive        = true;
+    // A double album is numbered per disc, so disc has to come first.
+    query.sortBy           = "ParentIndexNumber,IndexNumber,SortName";
+    query.limit            = 500;
+    query.extraFields      = "AlbumArtist,Album,AlbumId,AlbumPrimaryImageTag";
+
+    std::vector<JfItem> got = items(query, error);
+
+    // Jellyfin 12 translates AlbumIds to "the track's parent is this
+    // album". A library laid out one folder per artist has no album parent,
+    // so the filter matches nothing and the whole catalog comes back. The
+    // field on the track is right either way.
+    std::vector<JfItem> mine;
+    mine.reserve(got.size());
+    for (const JfItem& track : got) {
+        if (track.albumId.empty() || track.albumId == albumId) mine.push_back(track);
+    }
+    if (mine.size() != got.size()) {
+        LOGF("[music] server returned %lu track(s) for this album, %lu of them "
+             "actually on it", (unsigned long)got.size(),
+             (unsigned long)mine.size());
+        // Only worth worrying about where the cap could have cut the album
+        // itself off, which needs an artist with a great many tracks.
+        if ((int)got.size() >= query.limit) {
+            LOGF("[music] the unfiltered list hit the %d item cap, so this "
+                 "album may be short", query.limit);
+        }
+    }
+    return mine;
+}
+
+std::vector<JfItem> JellyfinClient::playlistItems(const std::string& playlistId,
+                                                  std::string& error)
+{
+    std::vector<JfItem> out;
+    if (userId_.empty()) { error = "Not signed in"; return out; }
+
+    const std::string body = getJson(
+        "/Playlists/" + Http::UrlEncode(playlistId) + "/Items"
+        "?userId=" + Http::UrlEncode(userId_) +
+        "&fields=PrimaryImageAspectRatio,AlbumArtist,Album,AlbumId"
+        "&enableImageTypes=Primary&limit=500", "", error);
+    if (body.empty()) return out;
+    return parseItemList(body);
+}
+
+std::vector<JfItem> JellyfinClient::albumArtists(const std::string& parentId,
+                                                 std::string& error,
+                                                 int startIndex, int limit,
+                                                 int* total)
+{
+    std::vector<JfItem> out;
+    if (userId_.empty()) { error = "Not signed in"; return out; }
+
+    std::string path = "/Artists/AlbumArtists?userId=" + Http::UrlEncode(userId_);
+    if (!parentId.empty()) path += "&parentId=" + Http::UrlEncode(parentId);
+    path += "&sortBy=SortName&sortOrder=Ascending&enableImageTypes=Primary";
+    if (startIndex > 0) path += "&startIndex=" + bj::ToString(startIndex);
+    if (limit > 0)      path += "&limit=" + bj::ToString(limit);
+
+    const std::string body = getJson(path, "", error);
+    if (body.empty()) return out;
+    if (total) {
+        JsonDoc doc(body);
+        *total = doc["TotalRecordCount"].asInt(0);
+    }
+    return parseItemList(body);
+}
+
+std::vector<JfItem> JellyfinClient::playlists(std::string& error)
+{
+    JfQuery query;
+    query.includeItemTypes = "Playlist";
+    query.recursive        = true;
+    query.limit            = 200;
+    return items(query, error);
 }
 
 // ------------------------------------------------------------ home rows
@@ -903,14 +1243,29 @@ std::vector<JfItem> JellyfinClient::nextUp(std::string& error, int limit)
     return body.empty() ? std::vector<JfItem>() : parseItemList(body);
 }
 
-std::vector<JfItem> JellyfinClient::recentlyAdded(std::string& error, int limit)
+std::vector<JfItem> JellyfinClient::similar(const std::string& itemId,
+                                           std::string& error, int limit)
+{
+    if (userId_.empty() || itemId.empty()) return {};
+    const std::string body = getJson(
+        "/Items/" + Http::UrlEncode(itemId) + "/Similar"
+        "?userId=" + Http::UrlEncode(userId_) +
+        "&limit=" + bj::ToString(limit) +
+        "&fields=Overview,ProductionYear"
+        "&enableUserData=true&enableImageTypes=Primary", "", error);
+    return body.empty() ? std::vector<JfItem>() : parseItemList(body);
+}
+
+std::vector<JfItem> JellyfinClient::recentlyAdded(std::string& error, int limit,
+                                                 const std::string& libraryId)
 {
     if (userId_.empty()) { error = "Not signed in"; return {}; }
-    const std::string body = getJson(
-        "/Items/Latest?userId=" + Http::UrlEncode(userId_) +
+    std::string path = "/Items/Latest?userId=" + Http::UrlEncode(userId_) +
         "&limit=" + bj::ToString(limit) +
         "&enableUserData=true&fields=Overview,ProductionYear"
-        "&enableImageTypes=Primary", "", error);
+        "&enableImageTypes=Primary";
+    if (!libraryId.empty()) path += "&parentId=" + Http::UrlEncode(libraryId);
+    const std::string body = getJson(path, "", error);
     // Latest returns a bare array rather than an object with Items.
     if (body.empty()) return {};
     JsonDoc doc(body);
@@ -944,26 +1299,48 @@ std::vector<JfItem> JellyfinClient::search(const std::string& term,
     q.searchTerm = term;
     q.recursive  = true;
     q.limit      = limit;
-    q.includeItemTypes = "Movie,Series,Episode";
+    // Music too. Leaving it out made an entire library unsearchable, which
+    // nobody noticed while music was the newest thing in the app.
+    q.includeItemTypes = "Movie,Series,Episode,MusicAlbum,MusicArtist,Audio";
     return items(q, error);
+}
+
+// The unversioned user data routes arrived in 10.9; before that they lived
+// under the user. Nothing reads the reply, so an older server drops the
+// change without a word and the next refresh undoes the tick.
+void JellyfinClient::userDataWrite(bool add, const std::string& modern,
+                                   const std::string& legacy)
+{
+    const HttpHeaders headers = HeadersFor(authHeaderValue());
+    HttpResponse r = add ? Http::Post(apiUrl(modern), "", headers)
+                         : Http::Delete(apiUrl(modern), headers);
+    if (r.status == 404 && !legacy.empty()) {
+        r = add ? Http::Post(apiUrl(legacy), "", headers)
+                : Http::Delete(apiUrl(legacy), headers);
+    }
+    if (!r.ok()) {
+        LOGF("[jellyfin] %s %s failed: %ld %s", add ? "set" : "clear",
+             modern.c_str(), r.status,
+             r.error.empty() ? "" : r.error.c_str());
+    }
 }
 
 void JellyfinClient::markPlayed(const std::string& itemId, bool played)
 {
     if (!signedIn() || itemId.empty()) return;
-    const std::string url = apiUrl("/UserPlayedItems/" + Http::UrlEncode(itemId) +
-                                   "?userId=" + Http::UrlEncode(userId_));
-    if (played) Http::Post(url, "", HeadersFor(authHeaderValue()));
-    else        Http::Delete(url, HeadersFor(authHeaderValue()));
+    const std::string id = Http::UrlEncode(itemId);
+    userDataWrite(played,
+                  "/UserPlayedItems/" + id + "?userId=" + Http::UrlEncode(userId_),
+                  "/Users/" + Http::UrlEncode(userId_) + "/PlayedItems/" + id);
 }
 
 void JellyfinClient::setFavorite(const std::string& itemId, bool favorite)
 {
     if (!signedIn() || itemId.empty()) return;
-    const std::string url = apiUrl("/UserFavoriteItems/" + Http::UrlEncode(itemId) +
-                                   "?userId=" + Http::UrlEncode(userId_));
-    if (favorite) Http::Post(url, "", HeadersFor(authHeaderValue()));
-    else          Http::Delete(url, HeadersFor(authHeaderValue()));
+    const std::string id = Http::UrlEncode(itemId);
+    userDataWrite(favorite,
+                  "/UserFavoriteItems/" + id + "?userId=" + Http::UrlEncode(userId_),
+                  "/Users/" + Http::UrlEncode(userId_) + "/FavoriteItems/" + id);
 }
 
 // --------------------------------------------------------- video playback
@@ -972,9 +1349,13 @@ void JellyfinClient::setFavorite(const std::string& itemId, bool favorite)
 static std::string DeviceProfileJson()
 {
     std::string json = "{";
-    json += "\"Name\":\"" + std::string(kAppName) + "\",";
-    json += "\"MaxStreamingBitrate\":" +
-            bj::ToString(JellyfinClient::VideoBitrateFor(BJ_MAX_VIDEO_HEIGHT)) + ",";
+    json += "\"Name\":\"" + std::string(kAppTitle) + "\",";
+    // Left out entirely where there is no ceiling: naming one is what makes
+    // the server re-encode a source that is merely bigger than the number.
+    if (BJ_MAX_BITRATE > 0) {
+        json += "\"MaxStreamingBitrate\":" +
+                bj::ToString(JellyfinClient::VideoBitrateFor(BJ_MAX_VIDEO_HEIGHT)) + ",";
+    }
 
     json += "\"DirectPlayProfiles\":[{"
             "\"Container\":\"" BJ_DIRECT_PLAY_CONTAINERS "\","
@@ -1036,8 +1417,10 @@ bool JellyfinClient::playbackInfo(const std::string& itemId,
         path += "&startTimeTicks=" + bj::ToString((long long)request.startTicks);
     }
     const int bitrate = request.maxBitrate > 0
-                      ? request.maxBitrate : VideoBitrateFor(BJ_MAX_VIDEO_HEIGHT);
-    path += "&maxStreamingBitrate=" + bj::ToString(bitrate);
+                      ? request.maxBitrate : BJ_MAX_BITRATE;
+    if (bitrate > 0) {
+        path += "&maxStreamingBitrate=" + bj::ToString(bitrate);
+    }
     path += "&maxAudioChannels=2";
 
     const std::string requestBody =
@@ -1109,6 +1492,16 @@ bool JellyfinClient::playbackInfo(const std::string& itemId,
     }
 
     if (out.mediaSourceId.empty()) { error = "The server named no media source"; return false; }
+
+    LOGV("[playback] %lu source(s), chose %s: %s, direct play %s, "
+         "audio #%d, subtitle #%d",
+         (unsigned long)out.sources.size(), out.mediaSourceId.c_str(),
+         chosen.container.c_str(), chosen.supportsDirectPlay ? "yes" : "no",
+         out.audioIndex, out.subtitleIndex);
+    for (const JfStream& stream : chosen.streams) {
+        LOGV("[playback]   %s #%d %s %s", stream.type.c_str(), stream.index,
+             stream.codec.c_str(), stream.label().c_str());
+    }
     return true;
 }
 
@@ -1165,7 +1558,7 @@ std::string JellyfinClient::videoHlsUrl(const PlaybackPlan& plan, int maxHeight,
                       Http::UrlEncode(plan.mediaSourceId) + "/master.m3u8";
     url += "?mediaSourceId=" + Http::UrlEncode(plan.mediaSourceId);
     url += "&deviceId="      + Http::UrlEncode(deviceId_);
-    url += "&api_key="       + Http::UrlEncode(accessToken_);
+    url += "&ApiKey="        + Http::UrlEncode(accessToken_);
     url += "&playSessionId=" + Http::UrlEncode(plan.playSessionId);
     // H.264 everywhere: MPEG-4 is cheaper to decode, but the server has no
     // hardware encoder for it and the encode cost outweighs the saving.
@@ -1175,9 +1568,18 @@ std::string JellyfinClient::videoHlsUrl(const PlaybackPlan& plan, int maxHeight,
     (void)profile;
     (void)level;
 #else
-    url += "&videoCodec=h264";
-    url += "&profile="       + Http::UrlEncode(profile);
-    url += "&level="         + bj::ToString(level);
+    url += "&videoCodec=" BJ_VIDEO_CODECS;
+    // Only while a stream copy is possible, and only for H.264: a capped
+    // client has already told the server to re-encode, so pinning it to the
+    // source's profile constrains the encoder for nothing and it can refuse
+    // outright, and an HEVC profile name means nothing to the H.264 encoder.
+    const bool sourceIsAvc = plan.videoCodec.empty() ||
+                             plan.videoCodec == "h264" ||
+                             plan.videoCodec == "avc";
+    if (maxHeight <= 0 && sourceIsAvc) {
+        url += "&profile=" + Http::UrlEncode(profile);
+        url += "&level="   + bj::ToString(level);
+    }
 #endif
     // maxHeight 0 is the caller asking for the source untouched, which only a
     // machine with no decode ceiling should do.
@@ -1210,10 +1612,13 @@ std::string JellyfinClient::videoHlsUrl(const PlaybackPlan& plan, int maxHeight,
         const int audio = prefs_.audioBitrate > 0 ? prefs_.audioBitrate : 192;
         url += "&audioBitRate=" + bj::ToString(audio * 1000);
     }
-    url += "&allowAudioStreamCopy=" + std::string(capped ? "false" : "true");
+    // Always: the codec list above is what decides whether a copy is
+    // possible, and a height cap has nothing to do with the audio track.
+    url += "&allowAudioStreamCopy=true";
     url += "&segmentContainer=ts";
-#if !defined(BJ_VIDEO_CODEC_MPEG4)
-    // Asking for AVC specifically would undo the codec choice above.
+#if !defined(BJ_VIDEO_CODEC_MPEG4) && !BJ_VIDEO_HEVC
+    // Asking for AVC specifically would undo the codec choice above, and
+    // where HEVC can be decoded it would also refuse a perfectly good copy.
     url += "&requireAvc=true";
 #endif
     // A cap is ignored unless stream copy is refused, and uncapped a copy is
@@ -1237,24 +1642,7 @@ std::string JellyfinClient::videoHlsUrl(const PlaybackPlan& plan, int maxHeight,
         url += "&subtitleMethod=Encode";
     }
     (void)startTicks;   // seeking picks a segment instead; see Player
-    return url;
-}
-
-std::string JellyfinClient::videoDirectUrl(const PlaybackPlan& plan) const
-{
-    if (serverUrl_.empty() || accessToken_.empty()) return "";
-    if (plan.mediaSourceId.empty()) return "";
-
-    const std::string container = plan.container.empty() ? "ts" : plan.container;
-    std::string url = serverUrl_ + "/Videos/" +
-                      Http::UrlEncode(plan.mediaSourceId) + "/stream." + container;
-    url += "?static=true";
-    url += "&mediaSourceId=" + Http::UrlEncode(plan.mediaSourceId);
-    url += "&deviceId="      + Http::UrlEncode(deviceId_);
-    url += "&api_key="       + Http::UrlEncode(accessToken_);
-    if (!plan.playSessionId.empty()) {
-        url += "&playSessionId=" + Http::UrlEncode(plan.playSessionId);
-    }
+    LOGV("[playback] stream url %s", Log::Redact(url).c_str());
     return url;
 }
 
@@ -1269,7 +1657,7 @@ std::string JellyfinClient::subtitleUrl(const std::string& itemId,
     std::string url = serverUrl_ + "/Videos/" + Http::UrlEncode(itemId) + "/" +
                       Http::UrlEncode(mediaSourceId) + "/Subtitles/" +
                       bj::ToString(streamIndex) + "/Stream." + format;
-    url += "?api_key=" + Http::UrlEncode(accessToken_);
+    url += "?ApiKey=" + Http::UrlEncode(accessToken_);
     return url;
 }
 
@@ -1287,16 +1675,41 @@ void JellyfinClient::stopTranscode(const std::string& playSessionId)
 
 // -------------------------------------------------------- playback reporting
 
-void JellyfinClient::reportPlaybackStart(const std::string& itemId)
+static const char* PlayMethodName(JellyfinClient::PlayMethod method)
+{
+    switch (method) {
+        case JellyfinClient::PlayMethod::DirectPlay:   return "DirectPlay";
+        case JellyfinClient::PlayMethod::DirectStream: return "DirectStream";
+        case JellyfinClient::PlayMethod::Transcode:
+        default:                                       return "Transcode";
+    }
+}
+
+// The session id belongs in every one of these. Without it the server has a
+// report and a transcode with nothing joining them, so stopping from the
+// dashboard leaves the encoder running.
+static std::string SessionField(const std::string& session)
+{
+    if (session.empty()) return std::string();
+    return ",\"PlaySessionId\":\"" + JsonEscape(session) + "\"";
+}
+
+void JellyfinClient::reportPlaybackStart(const std::string& itemId,
+                                         const std::string& session,
+                                         PlayMethod method)
 {
     if (!signedIn()) return;
     const std::string body =
         "{\"ItemId\":\"" + JsonEscape(itemId) + "\","
-        "\"PositionTicks\":0,\"IsPaused\":false,\"PlayMethod\":\"Transcode\"}";
+        "\"PositionTicks\":0,\"IsPaused\":false,\"CanSeek\":true,"
+        "\"PlayMethod\":\"" + PlayMethodName(method) + "\"" +
+        SessionField(session) + "}";
     Http::Post(apiUrl("/Sessions/Playing"), body, HeadersFor(authHeaderValue()));
 }
 
 void JellyfinClient::reportPlaybackProgress(const std::string& itemId,
+                                            const std::string& session,
+                                            PlayMethod method,
                                             int64_t positionTicks,
                                             bool paused)
 {
@@ -1305,7 +1718,9 @@ void JellyfinClient::reportPlaybackProgress(const std::string& itemId,
         "{\"ItemId\":\"" + JsonEscape(itemId) + "\","
         "\"PositionTicks\":" + bj::ToString((long long)positionTicks) + ","
         "\"IsPaused\":" + (paused ? "true" : "false") + ","
-        "\"PlayMethod\":\"Transcode\"}";
+        "\"CanSeek\":true,"
+        "\"PlayMethod\":\"" + PlayMethodName(method) + "\"" +
+        SessionField(session) + "}";
     Http::Post(apiUrl("/Sessions/Playing/Progress"), body, HeadersFor(authHeaderValue()));
 }
 
@@ -1318,12 +1733,14 @@ void JellyfinClient::reportPlaybackPing(const std::string& playSessionId)
 }
 
 void JellyfinClient::reportPlaybackStopped(const std::string& itemId,
+                                           const std::string& session,
                                            int64_t positionTicks)
 {
     if (!signedIn()) return;
     const std::string body =
         "{\"ItemId\":\"" + JsonEscape(itemId) + "\","
-        "\"PositionTicks\":" + bj::ToString((long long)positionTicks) + "}";
+        "\"PositionTicks\":" + bj::ToString((long long)positionTicks) +
+        SessionField(session) + "}";
     Http::Post(apiUrl("/Sessions/Playing/Stopped"), body, HeadersFor(authHeaderValue()));
 }
 
@@ -1437,5 +1854,54 @@ std::vector<JellyfinClient::JfCue> JellyfinClient::subtitles(
     if (inCue && !cue.text.empty()) out.push_back(cue);
 
     if (out.empty()) error = "That subtitle track was empty";
+    return out;
+}
+
+std::vector<JfItem> JellyfinClient::remoteSearch(const std::string& query,
+                                                 std::string& error, int limit)
+{
+    std::vector<JfItem> out;
+    if (!signedIn()) { error = "Not signed in"; return out; }
+
+    // Films and shows are separate lookups on this endpoint, unlike every
+    // other search in the API.
+    const char* kinds[2] = { "Movie", "Series" };
+    for (int k = 0; k < 2; ++k) {
+        const std::string body = "{\"SearchInfo\":{\"Name\":\"" +
+                                 JsonEscape(query) + "\"}}";
+        HttpResponse r = Http::Post(apiUrl(std::string("/Items/RemoteSearch/") +
+                                           kinds[k]),
+                                    body, HeadersFor(authHeaderValue()));
+        if (!r.ok()) {
+            // 403 is a server that keeps this for administrators, which is
+            // not a fault: it just means no results from here.
+            if (error.empty()) {
+                error = r.error.empty() ? "The server would not look that up"
+                                        : r.error;
+            }
+            continue;
+        }
+
+        JsonDoc doc(r.body);
+        for (const JsonValue& node : doc.root().items()) {
+            const std::string tmdb = node["ProviderIds"].str("Tmdb");
+            if (tmdb.empty()) continue;   // nothing to ask anyone else about
+
+            JfItem item;
+            item.source = MediaSource::Seerr;   // outside the library
+            item.tmdbId = tmdb;
+            item.id     = SeerrItemId(k == 0 ? "movie" : "tv",
+                                      bj::ParseDigits(tmdb));
+            item.type   = (k == 0) ? "Movie" : "Series";
+            item.name   = node.str("Name");
+            item.overview       = node.str("Overview");
+            item.productionYear = node["ProductionYear"].asInt(0);
+            item.artUrl         = node.str("ImageUrl");
+            if (!item.name.empty()) out.push_back(item);
+            if ((int)out.size() >= limit) break;
+        }
+        if ((int)out.size() >= limit) break;
+    }
+    if (!out.empty()) error.clear();
     return out;
 }

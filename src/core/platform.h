@@ -16,6 +16,9 @@
 #elif defined(_XBOX)
   #define BJ_PLATFORM_NAME "Midway"
   #define BJ_PLATFORM_LONG "Xbox"
+#elif defined(__ANDROID__)
+  #define BJ_PLATFORM_NAME "Bionic"
+  #define BJ_PLATFORM_LONG "Android"
 #elif defined(__APPLE__)
   #define BJ_PLATFORM_NAME "Darwin"
   #define BJ_PLATFORM_LONG "macOS"
@@ -28,21 +31,36 @@ inline constexpr const char* kPlatformName     = BJ_PLATFORM_NAME;
 inline constexpr const char* kPlatformLongName = BJ_PLATFORM_LONG;
 
 // The same name with its article, for running text. "the Wii U", but "macOS".
-#if defined(__APPLE__)
+#if defined(__APPLE__) || defined(__ANDROID__)
   #define BJ_PLATFORM_THE BJ_PLATFORM_LONG
 #else
   #define BJ_PLATFORM_THE "the " BJ_PLATFORM_LONG
 #endif
 inline constexpr const char* kPlatformArticleName = BJ_PLATFORM_THE;
 
+// Consoles only: a phone or a Mac does not wear its codename as a badge.
+#if defined(__APPLE__) || defined(__ANDROID__) || \
+    (!defined(__WIIU__) && !defined(_XBOX))
+  #define BJ_TITLE_PREFIX ""
+#else
+  #define BJ_TITLE_PREFIX BJ_PLATFORM_NAME " "
+#endif
+
+// What anybody actually reads: the window title, the bar at the top, the
+// About row, and the client name in the server's own device list.
+inline constexpr const char* kAppTitle = BJ_TITLE_PREFIX "Butter and Jelly";
+
 // Identity we present to Jellyfin. The server shows DeviceName in its
 // dashboard and in "Devices", so make it something recognizable on a TV.
 inline constexpr const char* kAppName       = BJ_PLATFORM_NAME " Butter and Jelly";
 inline constexpr const char* kAppShortName  = "ButterAndJelly";
-inline constexpr const char* kAppVersion    = "0.1.3";
+// The one place the version is written. build.gradle reads it from here.
+#define BJ_APP_VERSION "0.1.6"
+inline constexpr const char* kAppVersion    = BJ_APP_VERSION;
 
 #define BJ_COPYRIGHT_YEAR "2026"
-inline constexpr const char* kAppUserAgent  = "ButterAndJelly/0.1.3 (" BJ_PLATFORM_LONG ")";
+inline constexpr const char* kAppUserAgent  =
+    "ButterAndJelly/" BJ_APP_VERSION " (" BJ_PLATFORM_LONG ")";
 
 namespace Platform {
 
@@ -63,19 +81,22 @@ std::string CaBundlePath();
 bool FileExists(const std::string& path);
 bool MakeDirs(const std::string& path);
 
-// Rewrites a path the way this machine's C library wants it. Everything above
-// builds paths with forward slashes; the Xbox 360 addresses storage by device
-// and spells the rest with backslashes, and its CRT will not take a mixture.
-// The identity function everywhere else.
+// Paths are built with forward slashes. The Xbox 360 addresses storage by
+// device and its CRT will not take a mixture. Identity everywhere else.
 std::string NativePath(const std::string& path);
 
 // Monotonic milliseconds since start. Used for polling cadence and UI timing.
 uint64_t NowMs();
 
-// This machine's IPv4 address in host byte order, or 0 if unknown. Used to
-// derive a subnet-directed broadcast address, which some stacks deliver when
-// they drop 255.255.255.255.
+// Host byte order, or 0 if unknown. For a subnet-directed broadcast, which
+// some stacks deliver when they drop 255.255.255.255.
 uint32_t LocalIPv4();
+
+// Empty where the machine has a working network. Otherwise what is wrong
+// with it, in words worth putting in front of somebody: a console whose
+// interface never came up times every address out with nothing in SO_ERROR
+// to say why, which reads as the server being unreachable.
+const char* NetworkFault();
 
 #if defined(_XBOX) && !defined(_XENON)
 void LogMemory(const char* when);
@@ -85,14 +106,36 @@ void LogMemory(const char* when);
 void WarnIfMemoryLow(const char* where);
 #endif
 
-// What the network link can be expected to carry in bits per second, or 0
-// when it is not a constraint. Only the Xbox 360 answers: its wireless
-// measures around 3.5 Mbit/s, under what a 720p transcode asks for.
+// Bits per second, or 0 where it is not a constraint. Only the Xbox 360
+// answers: its wireless measures around 3.5 Mbit/s.
 uint32_t LinkBitrateCeiling();
 
-// Writes what the machine's video hardware can do to the log. On the console
-// this asks the H.264 block what it will accept; on the desktop it says
-// nothing, because there playback goes through a software decoder.
+// Asks the console's H.264 block what it accepts. Nothing on a desktop.
 void LogVideoCapabilities();
+
+// Free follows the grip, subject to the owner's rotation lock. Nothing but
+// a handheld can turn.
+enum class Orientation { Landscape, Portrait, Free };
+void SetOrientation(Orientation orientation);
+
+// For whatever the system shows outside the app. Calling this is also what
+// asks the system to keep the app running with the screen off.
+void NowPlaying(const std::string& title, const std::string& artist,
+                const std::string& album, double durationSeconds,
+                const std::string& coverPath);
+void PlaybackState(bool playing, double positionSeconds);
+void PlaybackStopped();
+
+// A film takes the whole panel, cutout included. Everything else leaves the
+// status bar where it is and lays out underneath it.
+void SetImmersive(bool immersive);
+
+// A button pressed out there. Kept in step with PlaybackService.java.
+enum class Transport { None = 0, Play, Pause, Next, Previous, Stop };
+Transport TakeTransport();
+
+// Where the scrubber out there was dragged to, or a negative number when it
+// has not been touched since this was last asked.
+double TakeSeekRequest();
 
 }  // namespace Platform

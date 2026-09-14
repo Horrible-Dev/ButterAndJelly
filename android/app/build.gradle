@@ -1,0 +1,96 @@
+apply plugin: 'com.android.application'
+
+// The same header the console builds read. major, minor and patch fold into
+// a code that only goes up, which is Play's one rule.
+def bjVersionName = {
+    def header = file("${rootDir}/../src/core/platform.h").text
+    // Anchored on the define: the user agent string mentions the macro too,
+    // and an unanchored match finds that instead on any reordering.
+    def found = (header =~ /(?m)^#define\s+BJ_APP_VERSION\s+"([^"]+)"/)
+    return found ? found[0][1] : '0.0.0'
+}()
+def bjVersionCode = {
+    def parts = bjVersionName.tokenize('.')
+    while (parts.size() < 3) parts << '0'
+    return parts[0].toInteger() * 10000 + parts[1].toInteger() * 100 +
+           parts[2].toInteger()
+}()
+
+// Absent where nothing is signing a release; the build is then unsigned.
+def bjKeystore = new Properties()
+def bjKeystoreFile = rootProject.file('keystore.properties')
+if (bjKeystoreFile.exists()) {
+    bjKeystoreFile.withInputStream { bjKeystore.load(it) }
+}
+
+android {
+    namespace 'dev.horrible.butterandjelly'
+    compileSdk 36
+    ndkVersion '27.2.12479018'
+
+    defaultConfig {
+        applicationId 'dev.horrible.butterandjelly'
+        // 24 is where getifaddrs and the NDK media APIs are all present.
+        minSdk 24
+        targetSdk 36
+        versionCode bjVersionCode
+        versionName bjVersionName
+
+        externalNativeBuild {
+            cmake {
+                arguments '-DANDROID_STL=c++_shared'
+                targets 'main'
+            }
+        }
+        ndk { abiFilters 'arm64-v8a', 'armeabi-v7a', 'x86_64' }
+    }
+
+    externalNativeBuild {
+        cmake {
+            path '../../CMakeLists.txt'
+            version '3.22.1+'
+        }
+    }
+
+    sourceSets {
+        main {
+            java.srcDirs += '../../third_party/SDL2-android/android-project/app/src/main/java'
+            // Staged rather than pointed at directly: the shared code looks
+            // under "assets/", and srcDirs would flatten it to the APK root.
+            assets.srcDirs += "${layout.buildDirectory.get()}/generated/bjassets"
+        }
+    }
+
+    signingConfigs {
+        release {
+            if (bjKeystore['storeFile']) {
+                storeFile     file(bjKeystore['storeFile'])
+                storePassword bjKeystore['storePassword']
+                keyAlias      bjKeystore['keyAlias']
+                keyPassword   bjKeystore['keyPassword']
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+            if (bjKeystore['storeFile']) signingConfig signingConfigs.release
+        }
+    }
+    packaging {
+        // Stored rather than deflated, so the loader can map them straight
+        // out of the APK at their 16KB alignment.
+        jniLibs.useLegacyPackaging false
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+
+tasks.register('stageAssets', Copy) {
+    from "${rootDir}/../assets"
+    into "${layout.buildDirectory.get()}/generated/bjassets/assets"
+}
+tasks.named('preBuild') { dependsOn 'stageAssets' }

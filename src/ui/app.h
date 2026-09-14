@@ -2,15 +2,14 @@
 
 // app.h: screens, focus, and the navigation model.
 //
-// Network calls go to the worker pool and their results are posted back, so
-// the UI keeps drawing while a library loads.
+// Network calls go to the worker pool and post their results back.
 
 #pragma once
 
 #include <atomic>
 #include <functional>
+#include <map>
 #include <memory>
-#include <vector>
 #include <string>
 #include <vector>
 
@@ -21,6 +20,8 @@
 #endif
 
 #include "core/jellyfin.h"
+#include "core/profile.h"
+#include "core/watch.h"
 #include "core/seerr.h"
 #include "core/features.h"
 #include "core/settings.h"
@@ -30,7 +31,6 @@
 #include "ui/art_cache.h"
 #include "ui/input_hint.h"
 
-#include <map>
 #include "ui/render.h"
 
 // A d-pad-shaped action, whatever produced it. Keyboard, GamePad, Pro
@@ -46,7 +46,10 @@ enum class Action {
 
 // How deep into a library the user has navigated. Movies stop at Library;
 // shows go Library -> Seasons -> Episodes.
-enum class LevelKind { Library, Seasons, Episodes, Folder };
+enum class LevelKind { Library, Seasons, Episodes, Folder,
+                       // Music. Tracks draw as a list rather than a grid,
+                       // because a song has no artwork of its own.
+                       Albums, Artists, Genres, Playlists, Tracks };
 
 // A browse level the user can come back to. Pushed on the way in so that
 // going back restores the exact focus and scroll position they left.
@@ -63,15 +66,23 @@ struct BrowseLevel {
 
 enum class Screen {
     Connecting,     // bringing up the network, restoring a session
-    Welcome,        // first run, nothing configured yet
-    ServerSelect,   // discovered servers
-    SignIn,         // Quick Connect code on screen, polling
+    Servers,        // every server, found or kept, and how to sign into one
     Home,           // rows: carry on watching, next up, recently added
     Browse,         // sidebar of libraries + poster grid
     Settings,       // server, account, quality, about
+    Profile,        // who is watching: region, services, key, servers
     About,          // credits and third party notices
     Detail,         // one item
     Playing,        // video on screen
+};
+
+// One per row, so two shelves on a page do not drag each other about.
+struct Shelf {
+    float    offset    = 0.0f;   // how far along, in layout units
+    float    velocity  = 0.0f;   // units per frame, decaying after a flick
+    float    maxOffset = 0.0f;   // set as it is drawn, so the pump can clamp
+    SDL_Rect rect{};             // where it was, so a touch can find it
+    uint64_t seen      = 0;      // the frame it last drew, to ignore stale ones
 };
 
 // One horizontal row on the home screen.
@@ -79,15 +90,72 @@ struct HomeRow {
     std::string title;
     std::vector<JfItem> items;
     int  focus = 0;      // which item is selected
-    int  scroll = 0;     // first visible item
+
+    // Search groups only. What the row means decides the badge its tiles
+    // carry and whether the focus is allowed to stop on it at all.
+    enum class Kind { Plain, Library, OnService, Requestable, Unavailable };
+    Kind kind = Kind::Plain;
+};
+
+// How a sideways row is laid out. Home and search draw the same row through
+// the same code and differ only in these.
+struct ShelfStyle {
+    FontSize heading    = FontSize::Body;
+    int      headingGap = 34;   // heading top to tile top
+    int      trailing   = 56;   // the captions, and the gap under them
+    bool     badges     = false;
+    bool     dimmed     = false;
+};
+
+// Where something was drawn, so a tap can find it. Rebuilt every draw and
+// tested against the previous frame, which is current: the layout only moves
+// in response to input, and input is handled between frames.
+struct HitZone {
+    enum class Kind {
+        Action,      // behaves as if `action` had been pressed
+        Tile,        // grid tile, index into items_
+        HomeTile,    // home screen, index is row * 1000 + column
+        SearchTile,  // a search result, same row * 1000 + column
+        ProfileRow,  // a row of the profile screen
+        PickerRow,   // a row of the list a profile row opened
+        Account,     // the name in the top bar, which is the way into a profile
+        WatchOn,     // a service chip under a title, index unused
+        LookUp,      // opens a title's TMDB page, for reading up on it
+        Sidebar,     // index into sidebar_
+        Service,     // the bottom bar, index is a MediaSource
+        SettingRow,  // index into the settings list
+        MenuRow,     // index into whichever menu is open
+        ServerRow,   // index into the Servers screen's row list
+        MusicTab,    // a section of a music library, index into the sections
+        QueueRow,    // a track further down the queue, index into it
+        Key,         // on screen keyboard, index is row * 100 + column
+        Seek,        // the scrub bar, index unused
+        Menu,        // opens the sidebar drawer, index unused
+        Scrim,       // the dimmed content behind an open drawer, closes it
+        MiniPlayer,  // the strip in the sidebar, back to the full player
+        MiniToggle,  // that strip's play and pause
+        SimilarTile, // a poster in More Like This, index into that list
+        Trailer,     // opens the trailer link, index unused
+        EditServer,  // that server's gear, index into savedServers_
+        SheetRow,    // a row of the panel over the Servers list,
+                     // index is row * 100 + which swatch, 0 for the row itself
+        TextField,   // the field being typed into, raises the keyboard again
+        TextDone,    // keeps what was typed
+        TextCancel,  // throws it away
+    };
+    SDL_Rect rect{};
+    Kind     kind   = Kind::Action;
+    Action   action = Action::None;
+    int      index  = 0;
 };
 
 // An entry in the sidebar. Home and Search sit above the libraries.
 struct SidebarEntry {
-    // Services is the tab row at the bottom, moved through left and right.
-    // Discover is one of Seerr's lists; Requests is what was asked for.
-    enum class Kind { Home, Search, Discover, Requests, Library, Settings,
-                      Services } kind = Kind::Library;
+    // Services is the tab row at the bottom. Music is the sections a music
+    // library is browsed through, which Jellyfin exposes as separate
+    // endpoints rather than one listing with a filter.
+    enum class Kind { Home, Search, Discover, Requests, Library, Music,
+                      Settings, Services } kind = Kind::Library;
     std::string title;
     std::string libraryId;
     int         mode = 0;      // Discover: which list. Requests: which filter.
@@ -100,20 +168,28 @@ public:
 
     bool init(SDL_Window* window, SDL_Renderer* renderer);
 
-    // Headless verification: draw for `delayMs`, write one PNG to `path`,
-    // then quit. Lets a build be checked without a person watching a screen.
-    void setAutoScreenshot(const std::string& path, int delayMs);
     void setSettings(const Settings& settings);
-
-    // Replays actions, one every `intervalMs`, before the screenshot fires,
-    // so a screen several levels deep can be reached unattended.
-    void setScriptedInput(const std::vector<Action>& actions, int intervalMs);
     void shutdown();
 
     // Returns false once the user has asked to quit.
     bool frame();
 
 private:
+    // ---- pointer ----
+    // Touch arrives as mouse events. A press that moves far enough becomes
+    // a scroll instead of a tap.
+    void  clipZones(const SDL_Rect* clip);   // sets the renderer clip too
+    void  pushZone(const HitZone& zone);
+    void  noteZone(const SDL_Rect& rect, Action action);
+    void  noteZone(const SDL_Rect& rect, HitZone::Kind kind, int index);
+    const HitZone* zoneAt(int x, int y) const;
+    bool  handlePointer(const SDL_Event& event);
+    void  scrollBy(float pixels);
+    void  scrollSidebarBy(float pixels);
+    void  tapZone(const HitZone& zone);
+    // Window coordinates into the coordinates everything is drawn in.
+    void  toLogical(int windowX, int windowY, int* outX, int* outY) const;
+
     // ---- input ----
     Action translate(const SDL_Event& event) const;
     // Directions from a held d-pad or stick, repeated while held. Menus are
@@ -122,6 +198,8 @@ private:
     void   openController(int deviceIndex);
     void   closeController(SDL_JoystickID which);
     void   handleAction(Action action);
+    // Nothing above the current page, so back means leave.
+    bool   atRootScreen() const;
     void   handleBrowseAction(Action action);
     void   drawBrowseMenu();
     void   handleBrowseMenuAction(Action action);
@@ -145,11 +223,56 @@ private:
     void   appendPage(int requestId, const std::vector<JfItem>& items,
                       int nextPage, int total);
     void   handleDetailAction(Action action);
-    void   handleServerSelectAction(Action action);
+
+    // ---- music ----
+    // Playing a track queues everything beside it.
+    bool   openMusicItem(const JfItem& item, const std::vector<JfItem>& list,
+                         int index);
+    bool   isMusicLibrary(const std::string& libraryId) const;
+    // Which item types a library holds, for queries that need telling.
+    std::string browseItemTypes(const std::string& libraryId) const;
+    void   loadMusicSection(int section, const std::string& libraryId);
+    void   loadAlbumTracks(const JfItem& album);
+    void   loadArtistAlbums(const JfItem& artist);
+    void   loadGenreAlbums(const JfItem& genre);
+    void   loadPlaylistTracks(const JfItem& playlist);
+    void   playQueue(const std::vector<JfItem>& tracks, int from);
+    bool   advanceQueue(int step);
+    // An icon replaces the label where one is given, so a control that has
+    // a glyph is not also spelled out.
+    void   drawButton(const SDL_Rect& box, const std::string& label,
+                      bool primary, bool focused = false,
+                      SDL_Texture* icon = nullptr);
+    // The Now Playing transport, which is drawn as bare glyphs rather than
+    // as the boxed buttons the rest of the app uses.
+    void   drawTransportButton(const SDL_Rect& box, const char* icon,
+                               const std::string& label, bool primary,
+                               bool on, int glyph);
+    bool   isPressed(const SDL_Rect& box) const;
+    // A finger, a mouse, or the Wii U's own screen. False where there is a
+    // pad and nothing else, and a hit zone is a wasted list entry.
+    bool   hasPointer() const;
+    // Whether the strip at the foot of the screen is worth its height.
+    bool   hintBarShown() const;
+    // Tells the system what is playing, so a lock screen has something to
+    // show and its buttons have somewhere to go.
+    void   publishNowPlaying();
+    void   handleTransport();
+    // Under the transport: the rest of the playlist, or the words. One
+    // swipe apart, because a phone has the room for one at a time.
+    enum class NowPlayingPanel { Queue, Lyrics };
+    void   drawQueuePanel(int x, int top, int width, int bottom);
+    void   drawLyrics(int x, int top, int width, int bottom);
+    void   drawPanelDots(int cx, int y);
+    void   loadLyrics(const JfItem& track);
+    void   drawSeekFlash();
+    void   drawMusicTabs(int y);
+    void   drawTrackList();
+    void   drawNowPlaying();
+    void   handleNowPlayingAction(Action action);
 
     // ---- flow ----
     void startup();                  // session restore or discovery
-    void beginDiscovery();
     void beginSignIn(const std::string& serverUrl);
     void pollQuickConnect();
     void loadLibraries();
@@ -158,10 +281,67 @@ private:
     void switchSource(MediaSource source);
     void drawBottomBar();
     void drawServerRow(int y);
-    void drawWelcome();
-    void handleWelcomeAction(Action action);
+    // ---- the Servers screen, and everything that sets one up -----------
+    // One row list behind the whole screen, so drawing, tapping and the
+    // stick cannot disagree.
+    struct ServerRow {
+        enum class Kind { Heading, Saved, Found, AddByAddress, OpenSettings };
+        Kind        kind = Kind::Saved;
+        int         index = 0;      // into savedServers_ or found_
+        std::string title;
+        std::string subtitle;
+        std::string note;
+    };
+    std::vector<ServerRow> serverRows() const;
+    int  nextServerRow(const std::vector<ServerRow>& rows, int from,
+                       int step) const;
+    void drawServers();
+    void handleServersAction(Action action);
+    void revealServerRow();
+    // Looks for servers on this network without taking the screen over.
+    void startDiscovery();
+    // Reaches a profile by whichever of its addresses answers first, then
+    // signs in or picks a live session back up.
+    void connectTo(const JfSavedServer& profile);
+    void openEditSheet(int savedIndex);
+    void closeSheet();
+    void keepEditedProfile();
+    // The rows of whichever sheet is open, built the same way as the list.
+    struct SheetRow {
+        enum class Kind {
+            Heading, Note, SchemeSecure, SchemeInsecure,
+            SignInUser, SignInPassword, SignInGo, SignInCode, SignInRetryCode,
+            EditName, EditFace, EditTint, EditEndpoint, EditAddEndpoint,
+            EditSeerrMode, EditSeerrAddress, EditSignOut, EditForget, EditDone
+        };
+        Kind        kind = Kind::Note;
+        int         index = 0;
+        std::string label;
+        std::string value;
+    };
+    std::vector<SheetRow> sheetRows() const;
+    int  nextSheetRow(const std::vector<SheetRow>& rows, int from,
+                      int step) const;
+    void drawSheet();
+    void handleSheetAction(Action action);
+    void activateSheetRow(const SheetRow& row);
+    void beginQuickConnect();
+    void submitCredentials();
+    void forgetSavedServer(int index);
+    // The state for one sideways row, remembered between frames. `key` is
+    // any number unique to that row on that screen.
+    Shelf& shelfFor(int key, const SDL_Rect& rect, float maxOffset);
+    // Carries a flick on after the finger lifts, and keeps every shelf
+    // inside its own bounds.
+    void   pumpShelves();
+    // Which shelf a touch landed on, or -1. Only rows drawn last frame
+    // count, so leaving a screen does not leave its rows tappable.
+    int    shelfAt(int x, int y) const;
+    void showServers();
+    // An x, drawn rather than borrowed from a font, for the same reason the
+    // chevron is.
+    void drawCross(const SDL_Rect& box, Color c);
     std::string activeServerName() const;
-    void beginManualServer();
     void commitManualServer();
     // Setting up the request server: address, then the same Quick Connect
     // the Jellyfin side uses, so there is no key to type.
@@ -176,9 +356,12 @@ private:
     void beginRequestServer();
     void commitRequestServer();
     void pollRequestQuickConnect();
-    void loadBarIcons();
+    void loadIcons();
     void drawIcon(SDL_Texture* icon, const SDL_Rect& box, Color tint,
-                  bool recolor);
+                  bool recolor, int inset = 16);
+    // At its own aspect rather than squared off: most brand marks are
+    // wordmarks and a squeezed one is unreadable.
+    void drawIconFitted(SDL_Texture* icon, const SDL_Rect& box, Uint8 alpha = 255);
     bool handleSidebarNav(Action action, bool canLeave);
     bool handleServiceTabs(Action action);
     void updateLayoutSize();
@@ -197,11 +380,19 @@ private:
     void drawKeyboard();
     // A pad gets the drawn keyboard; a real one does not.
     bool onScreenKeyboardWanted() const;
+    // Text is being entered, by either route: the drawn grid, or the
+    // device's own keyboard with the field showing what it types.
+    bool textEntryOpen() const { return keyboardOpen_ || typingDirect_; }
     void handleKeyboardAction(Action action);
     void runSearch(const std::string& term);
     void openDetail(int itemIndex);
+    // The same page for a record that is not in the current list, such as
+    // one reached through More Like This.
+    void openDetailItem(const JfItem& item);
+    void leaveDetail();
     void startPlayback(const JfItem& item, bool fromStart);
     void stopPlayback();
+    JellyfinClient::PlayMethod currentPlayMethod() const;
     void handlePlayerAction(Action action);
     // Audio, subtitle and version selection, over the picture.
     void drawPlayerMenu();
@@ -245,8 +436,6 @@ private:
     void draw();
     void drawChrome();               // top bar and bottom hints
     void drawConnecting();
-    void drawServerSelect();
-    void drawSignIn();
     void drawBrowse();
     void drawHome();
     // Tiles across a home row, from the width actually available.
@@ -254,17 +443,34 @@ private:
     // Pixel height of one row, tile plus its title and labels.
     int  homeRowHeight(size_t row) const;
     void clampHomeScroll();
+    void revealSettingsRow();
+    // Opens Settings, remembering what to go back to: the library behind it
+    // on a signed in session, the Servers list when there is none.
+    void showSettings(Screen from);
+    // Puts the focus on whatever a drag left on screen, so the first press
+    // after a scroll carries on from there instead of snapping back.
+    void realignFocus();
     void drawSearch();
     void drawSidebar();
+    // What is playing, at the foot of the sidebar, whenever the page showing
+    // is not the player itself.
+    void drawMiniPlayer(int top);
+    // Which home row covers this height, or -1 above and below them all.
+    int  homeRowAt(int y) const;
+    // One tile plus its gap, the distance the pad moves a row by.
+    int  homeTileStride() const;
+    // The sidebar as a drawer, drawn after the page because it covers it.
+    void drawDrawer();
     void drawSettings();
     // Built each frame: choosing manual Seerr opens more rows under it.
     enum class SettingAction {
         Heading,                 // a divider, not something to land on
+        Profile,                 // who is watching: region, services, key
         JellyfinServer, JellyfinAccount,
-        RequestAlongside, RequestElsewhere,
+        RequestAlongside, RequestPaired, RequestElsewhere,
         RequestAddress, RequestUser, RequestPassword, RequestTest, RequestSave,
         Display, Playback, VideoBitrate, Framerate,
-        AudioFormat, AudioBitrate,
+        AudioFormat, AudioBitrate, VideoAudioWhenLocked,
         Diagnostics, DiagnosticsNote, About,
     };
     struct SettingsEntry {
@@ -285,8 +491,60 @@ private:
     void switchServer();
     void useInputScheme(InputScheme scheme);
     void drawHints(const std::string& text, int x, int y);
+    void drawHintButtons(const std::string& text, int x, int y);
     void drawTile(const JfItem& item, const SDL_Rect& tile, bool focused);
+    // One sideways row: heading, tiles, captions, hit zones and the momentum
+    // that carries a flick. Returns the height it used.
+    int  drawShelf(const HomeRow& row, int key, int y, int left,
+                   int available, int tileWidth, bool rowFocused,
+                   HitZone::Kind zoneKind, const ShelfStyle& style);
+
+    // Which list a profile row opens. Declared here because the methods
+    // below take one.
+    enum class PickerFor { None, Region, Service };
+
+    void drawProfile();
+    void handleProfileAction(Action action);
+    void showProfile(Screen from);
+    void revealProfileRow();
+    void configureWatch();
+    void openPicker(PickerFor what);
+    void drawPicker();
+    void handlePickerAction(Action action);
+    void toggleService(const WatchProvider& provider);
+    void loadDetailWatch(const JfItem& item);
+#if BJ_HAS_SERVICES
+    int  drawWhereToWatch(int x, int y, int width);
+#endif
+
+    void drawSearchScreen();
+    void handleSearchAction(Action action);
+    // Collects what came back into the four groups, dropping anything the
+    // library already has from the ones below it.
+    void regroupSearch(const std::vector<JfItem>& library,
+                       const std::vector<JfItem>& elsewhere);
+    void searchTyped(const std::string& term);
+    // One button in a touch action row.
+    struct ActionButton {
+        const char* label;
+        Action      action;
+        bool        primary;
+    };
+    int  drawActionRow(const ActionButton* buttons, int count, int x, int y,
+                       int width);
     void drawDetail();
+    // Returns the height it used, or 0 where the item has no backdrop.
+    int  drawDetailHero(bool stacked);
+    // Each returns the height it finished at, so the page can stack them.
+    int  drawFactRow(int x, int y, int width);
+    // Play, trailer, favorite and watched, as icons.
+    int  drawDetailActions(int x, int y, int width);
+    int  drawCastShelf(int top);
+    int  drawSimilarShelf(int top);
+    // The record above its tracks. Returns the height it used.
+    int  drawAlbumHeader(int top, int left, int width);
+    int  trackHeaderHeight() const;
+    void clampDetailScroll();
     void drawPlayer();
     void drawToast();
     void drawDebugOverlay();
@@ -324,14 +582,149 @@ private:
     // The fixed bar: tabs 0..N-1 are services, N is the gear.
     SDL_Texture*             iconJellyfin_ = nullptr;
     SDL_Texture*             iconSeerr_    = nullptr;
-    SDL_Texture*             iconGear_     = nullptr;
+    // Required where their data is shown, and the way to a title's page.
+    SDL_Texture*             iconTmdb_     = nullptr;
+    // The transport row on the Now Playing screen.
+    SDL_Texture*             iconMenu_     = nullptr;
+    // The detail page's facts and actions.
+    SDL_Texture*             iconTomato_   = nullptr;
+
+    // Pinned where there is width, a drawer over the top where there is not.
+    bool                     sidebarDocked_ = true;
+    bool                     drawerOpen_    = false;
+    float                    drawerPx_      = 0.0f;
+    int                      contentLeft_   = 0;
+    // Where the sidebar itself is drawn, which is off the left edge while
+    // the drawer is shut.
+    int                      sidebarX_      = 0;
+    // A drag that began on the left edge is opening the drawer, not
+    // scrolling whatever happens to be under it.
+    bool                     edgeSwipe_     = false;
+    // Which shelf a sideways drag started on, so it is that row that moves
+    // and not whichever one the finger ends over.
+    std::map<int, Shelf>     shelves_;
+    int                      pointerShelf_ = -1;
+    uint64_t                 frameCount_   = 0;
+
+    // An address typed with no scheme. Kept rather than guessed: guessing
+    // puts a plain request in front of a server that only answers TLS.
+    std::string              pendingAddress_;
 
     bool                     bottomBarFocused_ = false;
     int                      bottomTab_ = 0;
     int                      bottomRow_ = 1;   // 0 server, 1 services
-    int                      welcomeRow_ = 0;
+    // What the server thinks is like the item being looked at, fetched
+    // behind the detail screen and empty until it lands.
+    std::vector<JfItem>      detailSimilar_;
+
+    // ---- search ---------------------------------------------------------
+    // Grouped by what can be done with them, in draw order. An empty group
+    // is not in the list at all.
+    std::vector<HomeRow>     searchRows_;
+    int                      searchRow_ = 0;      // which group has focus
+    bool                     searchOnField_ = true;
+    float                    searchScrollPx_ = 0.0f;
+    float                    searchMaxScrollPx_ = 0.0f;
+    // Typed but not yet asked about: the question waits for a pause.
+    std::string              searchPending_;
+    uint64_t                 searchDueMs_ = 0;
+    // What the results on screen belong to, so a reply to an older question
+    // can be dropped.
+    std::string              searchAsked_;
+    int                      searchSerial_ = 0;
+    int                      searchWaiting_ = 0;   // backends still to answer
+    std::string              searchLibraryError_;
+    std::string              searchRequestError_;
+    // What each backend last said, kept apart so one answering late does not
+    // wipe out what the other already gave.
+    std::vector<JfItem>      searchLibrary_;
+    std::vector<JfItem>      searchElsewhere_;
+
+    // ---- the profile screen ------------------------------------------------
+    struct ProfileRow {
+        enum class Kind { Heading, Note, Name, Region, Service, AddService,
+                          TmdbKey, Servers, Done };
+        Kind        kind = Kind::Note;
+        int         index = 0;      // into the profile's services
+        std::string label;
+        std::string value;
+    };
+    std::vector<ProfileRow> profileRows() const;
+    int   profileRow_ = 0;
+    float profileScrollPx_ = 0.0f;
+    float profileMaxScrollPx_ = 0.0f;
+    int   profileViewHeight_ = 0;
+    std::vector<int> profileRowTop_;
+    std::vector<int> profileRowHeight_;
+    // Where Back goes, the same way Settings remembers it.
+    Screen profileFrom_ = Screen::Home;
+
+    // Every service, or every region. Too long for a menu.
+    PickerFor              picker_ = PickerFor::None;
+    int                    pickerRow_ = 0;
+    float                  pickerScrollPx_ = 0.0f;
+    float                  pickerMaxScrollPx_ = 0.0f;
+    bool                   pickerAll_ = false;   // past the popular ones
+    bool                   pickerBusy_ = false;
+    std::string            pickerError_;
+    std::vector<WatchProvider> pickerProviders_;
+    std::vector<WatchRegion>   pickerRegions_;
+
+    WatchClient            watch_;
+    // Fetched behind the detail page, for the title on it.
+    WatchAvailability      detailWatch_;
+    std::string            detailWatchFor_;   // which tmdbId it belongs to
+    // The list the viewer came from, and the trail through More Like This.
+    // Back follows these rather than assuming Browse.
+    Screen                   lastList_ = Screen::Browse;
+    std::vector<JfItem>      detailStack_;
+    // The record itself, behind its track list: the tracks carry the album's
+    // name but not its artwork, its year or the artist's backdrop.
+    JfItem                   curAlbum_;
+    // How far down the detail page has been pushed, and how tall it turned
+    // out to be, measured as it drew.
+    float                    detailScrollPx_ = 0.0f;
+    int                      detailHeight_   = 0;
+
+    std::vector<JfSavedServer> savedServers_;
+    int                      serversRow_ = 0;
+    float                    serversScrollPx_ = 0.0f;
+    float                    serversMaxScrollPx_ = 0.0f;
+    std::vector<int>         serversRowTop_;
+    std::vector<int>         serversRowHeight_;
+    int                      serversViewHeight_ = 0;
+
+    // A panel over the Servers list, not a screen of its own.
+    enum class ServerSheet { None, Scheme, SignIn, Edit };
+    ServerSheet              sheet_ = ServerSheet::None;
+    int                      sheetRow_ = 0;
+    float                    sheetScrollPx_ = 0.0f;
+    float                    sheetMaxScrollPx_ = 0.0f;
+    int                      sheetViewHeight_ = 0;
+    std::vector<int>         sheetRowTop_;
+    std::vector<int>         sheetRowHeight_;
+    // The profile being edited, and where it came from. An index of -1 is
+    // one that has not been kept yet.
+    JfSavedServer            editProfile_;
+    int                      editIndex_ = -1;
+    // Which endpoint of the profile is being typed into, or -1 for a new one.
+    int                      editEndpoint_ = -1;
+
+    // Both ways at once: a code where the server has Quick Connect on, and
+    // a name and password underneath it.
+    bool                     signInQuickConnect_ = true;
+    bool                     signInBusy_ = false;
+    std::string              signInUser_;
+    std::string              signInPassword_;
     int                      sidebarScroll_ = 0;
-    int                      settingsScroll_ = 0;
+    int                      sidebarVisibleRows_ = 0;   // measured in the draw
+    float                    settingsScrollPx_ = 0.0f;
+    float                    settingsMaxScrollPx_ = 0.0f;
+    // Where each settings row sat last frame, in content space, so a
+    // controller can scroll the list to whatever it just moved onto.
+    std::vector<int>         settingsRowTop_;
+    std::vector<int>         settingsRowHeight_;
+    int                      settingsViewHeight_ = 0;
     // The home screen is showing Seerr's rows rather than the library's.
     bool                     showingSeerr_ = false;
     WorkerPool               pool_{ 4 };
@@ -344,9 +737,9 @@ private:
     std::string statusLine_ = "Starting up";
     std::string errorLine_;
 
-    // Server selection
+    // What answered the last look around the network, and whether one is
+    // happening now.
     std::vector<JfServer>  servers_;
-    int  serverIndex_ = 0;
     std::atomic<bool> discovering_{ false };
 
     // Sign-in
@@ -405,6 +798,10 @@ private:
     // Settings
     Settings settings_;
     int      settingsRow_ = 0;
+    // A drag has moved the list away from the focus, which stays put until
+    // something is pressed.
+    bool     focusAdrift_ = false;
+    Screen   settingsFrom_ = Screen::Home;
     // Signing out is asked twice, and only from Settings.
     bool     confirmSignOut_ = false;
     uint64_t confirmUntilMs_ = 0;   // set from kPlaybackMaxHeight at startup
@@ -412,14 +809,19 @@ private:
     // Search
     std::string searchTerm_;
     // What the on-screen keyboard is collecting.
-    enum class KeyboardFor { Search, ServerAddress,
-                            RequestServerAddress, RequestUser, RequestPassword };
-    // Shared by both ways in: opens text entry for whatever purpose says.
-    void beginTextEntry(KeyboardFor purpose);
+    enum class KeyboardFor { Search, ServerAddress, SignInUser, SignInPassword,
+                            RequestServerAddress, RequestUser, RequestPassword,
+                            ServerLabel, ServerEndpoint, ServerSeerr,
+                            ProfileName, TmdbKey };
+    // `seed` prefills the field.
+    void beginTextEntry(KeyboardFor purpose,
+                        const std::string& seed = std::string());
     void commitTextEntry();
     void cancelTextEntry();
     KeyboardFor keyboardFor_ = KeyboardFor::Search;
     bool keyboardOpen_ = false;
+    // A byte offset into searchTerm_, which is every field in the app.
+    size_t textCaret_ = 0;
     // Real keystrokes instead of the drawn keyboard.
     bool typingDirect_ = false;
     int  keyRow_ = 0;
@@ -439,6 +841,67 @@ private:
     // glides instead of snapping a whole row at a time.
     float gridScrollPx_       = 0.0f;
     float gridScrollTargetPx_ = 0.0f;
+
+    // Zones being collected this frame, and what the last frame collected.
+    std::vector<HitZone> zonesBuilding_;
+    SDL_Rect zoneClip_{};
+    bool     zoneClipped_ = false;
+    std::vector<HitZone> zones_;
+    bool     pointerDown_  = false;
+    bool     pointerDrag_  = false;   // moved far enough to be a scroll
+    int      pointerX_     = 0;       // where it went down, logical
+    int      pointerY_     = 0;
+    int      pointerLastY_ = 0;
+    int      pointerLastX_ = 0;
+    uint64_t pointerDownMs_ = 0;
+
+    // Whether the music sections are showing in the sidebar.
+    bool musicOpen_ = false;
+    bool haveMusic_ = false;
+    std::string musicLibraryId_;   // empty when more than one, meaning all
+    int  musicSection_ = 0;
+
+    // Fetched per track, and empty for most of them.
+    std::vector<JellyfinClient::JfLyricLine> lyrics_;
+    std::string lyricsForId_;
+    int         lyricsRequestId_ = 0;
+    NowPlayingPanel nowPlayingPanel_ = NowPlayingPanel::Queue;
+    float       queueScrollPx_ = 0.0f;
+
+    std::vector<JfItem> queue_;
+    std::vector<int>    queueOrder_;
+    int  queuePos_     = 0;
+    bool queueShuffle_ = false;
+    bool queueRepeat_  = false;
+    // A press that starts on the scrub bar stays a seek even if the thumb
+    // wanders, which on a bar it always does.
+    bool     pointerOnSeek_ = false;
+    // A drag that starts in the sidebar scrolls the sidebar, not the grid
+    // beside it.
+    bool     pointerOnSidebar_ = false;
+    // Which way a drag went, settled once and kept for its whole length so
+    // it cannot switch from scrolling to swiping half way.
+    enum class DragAxis { Unknown, Vertical, Horizontal };
+    DragAxis pointerAxis_ = DragAxis::Unknown;
+    // What is under the finger right now, so it can be drawn as pressed.
+    // A control that does not answer a touch reads as broken.
+    SDL_Rect pressedRect_{};
+    bool     pressed_ = false;
+    // Two taps on the same edge of the picture, close enough together to be
+    // one gesture. Zero is the middle, which plays and pauses instead.
+    uint64_t lastTapMs_   = 0;
+    int      lastTapSide_ = 0;
+    // The arrows that answer a double tap, and which side they are on.
+    bool     screenHeldAwake_  = false;
+    // What was last handed out, so the same thing is not sent every frame.
+    std::string publishedTrackId_;
+    bool        publishedPlaying_ = false;
+    bool        publishedCover_   = false;
+    uint64_t    publishedAtMs_    = 0;
+    uint64_t seekFlashUntilMs_ = 0;
+    int      seekFlashSide_    = 0;
+    float    sidebarDragPx_    = 0.0f;
+    SDL_Rect pointerSeekBar_{};
     std::atomic<bool> itemsLoading_{ false };
 
     // Paging. pageNext_ is zero once the server has nothing more.
@@ -455,6 +918,9 @@ private:
     InputScheme inputScheme_ = InputScheme::Nintendo;
 #elif defined(_XBOX)
     InputScheme inputScheme_ = InputScheme::Xbox;
+#elif BJ_HANDHELD
+    // No pad is attached and none is coming, so start where it will end up.
+    InputScheme inputScheme_ = InputScheme::Touch;
 #else
     InputScheme inputScheme_ = InputScheme::Keyboard;
 #endif
@@ -561,13 +1027,9 @@ private:
     bool showDebug_ = false;
     int  screenshotCounter_ = 0;
 
-    std::string autoShotPath_;
-    uint64_t    autoShotAtMs_ = 0;
-
-    std::vector<Action> scriptedActions_;
-    size_t              scriptIndex_   = 0;
-    int                 scriptIntervalMs_ = 1200;
-    uint64_t            nextScriptedMs_ = 0;
+    // What the sidebar is allowed this frame, settled in updateLayoutSize
+    // along with the rest of the layout.
+    int  sidebarWidth_ = 300;
     int  logicalW_ = 1280;
     int  logicalH_ = 720;
 };

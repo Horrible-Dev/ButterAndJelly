@@ -25,7 +25,7 @@ SDL ships them as PC `ps_2_0` bytecode, which Xenos rejects, so all three fail
 to create and the renderer stops advertising YUV. The vendored copy keeps the
 HLSL and compiles it on the console with `D3DXCompileShader`.
 
-Without this, colour conversion falls to the CPU: about 78ms a frame at 720p
+Without this, color conversion falls to the CPU: about 78ms a frame at 720p
 against a 41.7ms budget.
 
 ## YUV plane format

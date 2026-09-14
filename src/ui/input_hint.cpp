@@ -17,11 +17,13 @@ constexpr Glyphs kGlyphs[] = {
     { 0xE04B, 0xE041, 0xE051, 0xE053, 0xE009, 0xE078, 0xE080 },
     // Wii U: A, B, Y, X, plus, L, R
     { 0xE005, 0xE007, 0xE019, 0xE017, 0xE00F, 0xE00B, 0xE013 },
+    // Touch has no glyph font; the words below are all it uses.
+    { 0, 0, 0, 0, 0, 0, 0 },
 };
 
 constexpr const char* kFonts[] = {
     "input_keyboard.ttf", "input_xbox.ttf",
-    "input_playstation.ttf", "input_nintendo.ttf",
+    "input_playstation.ttf", "input_nintendo.ttf", "",
 };
 
 // Words for when the glyph font is missing, so a hint never reads as a box.
@@ -33,6 +35,9 @@ constexpr Names kNames[] = {
     { "A",     "B",      "X",      "Y",        "Start",   "LB",   "RB"   },
     { "Cross", "Circle", "Square", "Triangle", "Options", "L1",   "R1"   },
     { "A",     "B",      "Y",      "X",        "+",       "L",    "R"    },
+    // Touch names no buttons: the hint itself is what gets tapped, so the
+    // label stands alone.
+    { "",      "",       "",       "",         "",        "",     ""     },
 };
 
 std::string Utf8(unsigned cp)
@@ -71,8 +76,11 @@ const char* HintFontFile(InputScheme scheme)
     return kFonts[(int)scheme];
 }
 
+bool SchemeIsTouch(InputScheme scheme) { return scheme == InputScheme::Touch; }
+
 std::string HintGlyph(InputScheme scheme, char token)
 {
+    if (scheme == InputScheme::Touch) return "";
     unsigned cp = 0;
     if (IndexFor(token, kGlyphs[(int)scheme], &cp) < 0) return "";
     return Utf8(cp);

@@ -2,8 +2,7 @@
 
 // core/http.h over Berkeley sockets, for platforms with no libcurl.
 //
-// HTTP/1.1 GET, POST and DELETE, one connection per request. No TLS: an
-// https:// address fails with a clear message rather than pretending.
+// HTTP/1.1 GET, POST and DELETE, one connection per request. No TLS.
 
 #include "core/http.h"
 
@@ -281,7 +280,12 @@ socket_t Connect(const ParsedUrl& url, std::string& error)
 // them are still there afterwards.
 class Reader {
 public:
-    Reader(socket_t s, DWORD deadline) : s_(s), deadline_(deadline) {}
+    // `idleMs` is how long a connection may produce nothing before it counts
+    // as dead. Not a total: a track streams for as long as it lasts, and the
+    // sink holds it back on purpose to keep the buffer a few seconds ahead,
+    // so a whole-request deadline cuts every song off at the same moment.
+    Reader(socket_t s, DWORD idleMs)
+        : s_(s), idleMs_(idleMs), deadline_(GetTickCount() + idleMs) {}
 
     // Reads one CRLF-terminated line, without the terminator.
     bool line(std::string& out)
@@ -335,6 +339,7 @@ private:
             if (got > 0) {
                 buf_.resize((size_t)got);
                 pos_ = 0;
+                deadline_ = GetTickCount() + idleMs_;
                 return true;
             }
             buf_.clear();
@@ -352,6 +357,7 @@ private:
     }
 
     socket_t s_;
+    DWORD    idleMs_;
     DWORD    deadline_;
     std::vector<uint8_t> buf_;
     size_t   pos_ = 0;
@@ -511,7 +517,9 @@ HttpResponse Perform(const char* method, const std::string& url,
         return response;
     }
 
-    Reader reader(s, deadline);
+    // Connecting and sending keep the whole-request deadline; reading does
+    // not, or a stream is cut off the moment the request is a minute old.
+    Reader reader(s, (DWORD)(g_timeoutSeconds * 1000));
 
     std::string statusLine;
     if (!reader.line(statusLine)) {
@@ -584,6 +592,9 @@ HttpResponse Perform(const char* method, const std::string& url,
     // 204 and 304 carry no body whatever the headers say.
     response.contentLength = contentLength;
     response.rangeStart    = rangeStart;
+
+    LOGV("[http] %s %s -> %ld", method, Log::Redact(url).c_str(),
+         response.status);
 
     const bool bodyless = (response.status == 204 || response.status == 304);
     bool complete = true;
@@ -715,14 +726,24 @@ bool GetToFile(const std::string& url, const std::string& path,
 }
 
 HttpResponse GetStreaming(const std::string& url, const HttpSink& sink,
-                          const HttpHeaders& headers)
+                          const HttpHeaders& headers,
+                          const HttpLengthFn& onLength)
 {
     bool stopped = false;
+    bool told    = false;
     HttpResponse response = Perform("GET", url, nullptr, headers,
         [&sink, &stopped](const uint8_t* data, size_t length) {
             if (!sink(data, length)) { stopped = true; return false; }
             return true;
         }, kMaxRedirects);
+
+    // This reader parses the head before it starts the body, so the length
+    // is known by now rather than during. Late, but not too late: nothing
+    // asks until the first frames have played.
+    if (onLength && !told && response.contentLength > 0) {
+        told = true;
+        onLength(response.contentLength);
+    }
 
     // A caller-requested stop is not a failure; report it as such.
     if (stopped) response.error.clear();

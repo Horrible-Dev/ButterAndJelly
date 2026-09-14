@@ -1,3 +1,12 @@
 [submodule "third_party/OXDK"]
 	path = third_party/OXDK
 	url = https://github.com/MrMilenko/OXDK
+[submodule "third_party/SDL2-android"]
+	path = third_party/SDL2-android
+	url = https://github.com/libsdl-org/SDL
+[submodule "third_party/curl"]
+	path = third_party/curl
+	url = https://github.com/curl/curl
+[submodule "third_party/mbedtls"]
+	path = third_party/mbedtls
+	url = https://github.com/Mbed-TLS/mbedtls

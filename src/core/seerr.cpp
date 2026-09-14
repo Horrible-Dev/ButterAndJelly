@@ -40,28 +40,15 @@ std::string PosterUrl(const std::string& posterPath, int targetWidth)
     return std::string(kTmdbImageBase) + size + posterPath;
 }
 
-// Hand rolled: the 2003 CRT behind the Xbox libcxx has neither atoll nor a
-// usable atoi through <cstdlib>.
-long long ParseDigits(const char* text)
-{
-    long long value = 0;
-    for (const char* p = text; p && *p >= '0' && *p <= '9'; ++p) {
-        value = value * 10 + (*p - '0');
-    }
-    return value;
-}
-
 int YearFromDate(const std::string& date)
 {
     if (date.size() < 4) return 0;
-    return (int)ParseDigits(date.substr(0, 4).c_str());
+    return (int)bj::ParseDigits(date.substr(0, 4));
 }
 
-// One result from discover or search into the shape the grid already draws.
-//
-// Seerr hands back the Jellyfin id for anything already in the library, so an
-// available result becomes an ordinary Jellyfin item and plays like one. What
-// is left is what Seerr is for: things to ask for.
+// Into the shape the grid already draws. Seerr hands back the Jellyfin id
+// for anything already in the library, so those become ordinary Jellyfin
+// items and play.
 bool ItemFromJson(const JsonValue& node, int posterWidth, JfItem& out)
 {
     const std::string mediaType = node["mediaType"].asString();
@@ -72,6 +59,7 @@ bool ItemFromJson(const JsonValue& node, int posterWidth, JfItem& out)
 
     out.source = MediaSource::Seerr;
     out.id     = SeerrItemId(mediaType, tmdbId);
+    out.tmdbId = bj::ToString(tmdbId);
     out.type   = (mediaType == "movie") ? "Movie" : "Series";
     out.name   = (mediaType == "movie") ? node["title"].asString()
                                         : node["name"].asString();
@@ -135,7 +123,7 @@ bool ParseSeerrItemId(const std::string& id, std::string& mediaType,
     if (colon == std::string::npos) return false;
 
     mediaType = id.substr(typeStart, colon - typeStart);
-    tmdbId    = ParseDigits(id.c_str() + colon + 1);
+    tmdbId    = bj::ParseDigits(id.c_str() + colon + 1);
     return tmdbId > 0 && !mediaType.empty();
 }
 
@@ -632,6 +620,7 @@ bool SeerrClient::title(const std::string& mediaType, long long tmdbId,
     JfItem item;
     item.source = MediaSource::Seerr;
     item.id     = SeerrItemId(mediaType, (int)tmdbId);
+    item.tmdbId = bj::ToString(tmdbId);
     item.type   = (mediaType == "movie") ? "Movie" : "Series";
     item.name   = (mediaType == "movie") ? node["title"].asString()
                                          : node["name"].asString();
@@ -665,6 +654,28 @@ bool SeerrClient::title(const std::string& mediaType, long long tmdbId,
             if (joined.size() > 60) break;
         }
         item.studios = joined;
+    }
+
+    // Faces. The request server passes TMDB's credits through, so this is
+    // the same cast the library would have shown for something it owned.
+    {
+        const JsonValue credits = node["credits"];
+        const JsonValue cast    = credits.valid() ? credits["cast"]
+                                                  : node["cast"];
+        for (const JsonValue& who : cast.items()) {
+            JfPerson person;
+            person.name = who.str("name");
+            if (person.name.empty()) continue;
+            person.role = who.str("character");
+            person.type = "Actor";
+            person.id   = "tmdbperson" + bj::ToString(who["id"].asInt(0));
+            const std::string profile = who.str("profilePath");
+            if (profile.empty()) continue;   // a grid of blanks is not a cast
+            person.primaryTag = "profile";
+            person.imageUrl   = std::string(kTmdbImageBase) + "w185" + profile;
+            item.people.push_back(person);
+            if (item.people.size() >= 20) break;
+        }
     }
 
     // Films give a runtime in minutes; shows give the length of an episode.
@@ -793,4 +804,140 @@ bool SeerrClient::request(const JfItem& item, std::string& error)
         return false;
     }
     return true;
+}
+
+// ------------------------------------------------------------ where to watch
+
+bool SeerrClient::watchProviders(const std::string& mediaType,
+                                 const std::string& region,
+                                 std::vector<WatchProvider>& out,
+                                 std::string& error)
+{
+    out.clear();
+    if (!configured()) { error = "No request server configured"; return false; }
+
+    const std::string what = (mediaType == "tv") ? "tv" : "movies";
+    HttpResponse response = Http::Get(
+        apiUrl("/watchproviders/" + what + "?watchRegion=" +
+               Http::UrlEncode(region)), authHeaders());
+    if (!response.ok()) {
+        error = response.error.empty() ? "The request server would not answer"
+                                       : response.error;
+        return false;
+    }
+
+    JsonDoc doc(response.body);
+    // A bare array, not an object with a results key.
+    for (const JsonValue& node : doc.root().items()) {
+        WatchProvider provider;
+        provider.id       = node["id"].asInt(0);
+        provider.name     = node.str("name");
+        provider.logoPath = node.str("logoPath");
+        provider.priority = node["displayPriority"].asInt(999);
+        if (provider.id != 0) out.push_back(provider);
+    }
+    LOGF("[watch] %lu provider(s) for %s from the request server",
+         (unsigned long)out.size(), region.c_str());
+    return true;
+}
+
+bool SeerrClient::watchRegions(std::vector<WatchRegion>& out,
+                               std::string& error)
+{
+    out.clear();
+    if (!configured()) { error = "No request server configured"; return false; }
+
+    HttpResponse response = Http::Get(apiUrl("/watchproviders/regions"),
+                                      authHeaders());
+    if (!response.ok()) {
+        error = response.error.empty() ? "The request server would not answer"
+                                       : response.error;
+        return false;
+    }
+
+    JsonDoc doc(response.body);
+    for (const JsonValue& node : doc.root().items()) {
+        WatchRegion region;
+        region.code = node.str("iso_3166_1");
+        region.name = node.str("english_name");
+        if (region.name.empty()) region.name = node.str("native_name");
+        if (!region.code.empty()) out.push_back(region);
+    }
+    return true;
+}
+
+bool SeerrClient::watchAvailability(const std::string& mediaType,
+                                    const std::string& tmdbId,
+                                    const std::string& region,
+                                    WatchAvailability& out, std::string& error)
+{
+    out = WatchAvailability();
+    if (!configured()) { error = "No request server configured"; return false; }
+
+    HttpResponse response = Http::Get(apiUrl("/" + mediaType + "/" + tmdbId),
+                                      authHeaders());
+    if (!response.ok()) {
+        error = response.error.empty() ? "The request server would not answer"
+                                       : response.error;
+        return false;
+    }
+
+    JsonDoc doc(response.body);
+    for (const JsonValue& node : doc["watchProviders"].items()) {
+        if (node.str("iso_3166_1") != region) continue;
+        out.link = node.str("link");
+        // Two of the five. What is missing is missing at the server, not
+        // here: see docs/design-brief.md section 10.
+        for (const JsonValue& entry : node["flatrate"].items()) {
+            WatchOffer offer;
+            offer.tier              = WatchTier::Flatrate;
+            offer.provider.id       = entry["id"].asInt(0);
+            offer.provider.name     = entry.str("name");
+            offer.provider.logoPath = entry.str("logoPath");
+            offer.provider.priority = entry["displayPriority"].asInt(999);
+            if (offer.provider.id != 0) out.offers.push_back(offer);
+        }
+        for (const JsonValue& entry : node["buy"].items()) {
+            WatchOffer offer;
+            offer.tier              = WatchTier::Buy;
+            offer.provider.id       = entry["id"].asInt(0);
+            offer.provider.name     = entry.str("name");
+            offer.provider.logoPath = entry.str("logoPath");
+            offer.provider.priority = entry["displayPriority"].asInt(999);
+            if (offer.provider.id != 0) out.offers.push_back(offer);
+        }
+        break;
+    }
+    out.asked = true;
+    return true;
+}
+
+std::vector<JfItem> SeerrClient::recommendations(const std::string& mediaType,
+                                                 long long tmdbId,
+                                                 std::string& error, int limit)
+{
+    std::vector<JfItem> out;
+    if (!configured()) { error = "No request server configured"; return out; }
+    if (mediaType != "movie" && mediaType != "tv") return out;
+
+    const std::string url = apiUrl("/" + mediaType + "/" +
+                                   bj::ToString(tmdbId) + "/recommendations");
+    HttpResponse response = Http::Get(url, authHeaders());
+    if (!response.ok()) {
+        error = response.error.empty() ? "The request server would not answer"
+                                       : response.error;
+        return out;
+    }
+
+    JsonDoc doc(response.body);
+    for (const JsonValue& node : doc["results"].items()) {
+        JfItem item;
+        // Seerr hands back a Jellyfin id for anything the library already
+        // has, so a row of these is a mix of what can be played and what
+        // can be asked for, which is exactly what it should be.
+        if (!ItemFromJson(node, BJ_POSTER_WIDTH, item)) continue;
+        out.push_back(item);
+        if ((int)out.size() >= limit) break;
+    }
+    return out;
 }

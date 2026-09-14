@@ -21,9 +21,11 @@ public:
 
     virtual ~VideoDecoder() = default;
 
-    // maxWidth/maxHeight size the decoder's working memory up front. The
-    // console reserves it once and cannot grow it later.
-    virtual bool open(int maxWidth, int maxHeight, std::string& error) = 0;
+    // streamType is the MPEG-TS value from the demuxer: 0x1B for H.264,
+    // 0x24 for HEVC. maxWidth/maxHeight size the decoder's working memory up
+    // front, which the console reserves once and cannot grow later.
+    virtual bool open(int streamType, int maxWidth, int maxHeight,
+                      std::string& error) = 0;
     virtual void close() = 0;
 
     // Feeds one access unit. Frames come out through the callback, and there

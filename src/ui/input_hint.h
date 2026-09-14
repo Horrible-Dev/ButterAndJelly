@@ -11,7 +11,10 @@
 
 #include <SDL.h>
 
-enum class InputScheme { Keyboard, Xbox, PlayStation, Nintendo };
+enum class InputScheme { Keyboard, Xbox, PlayStation, Nintendo, Touch };
+
+// Touch has no buttons to name, so the hint bar says what to do instead.
+bool SchemeIsTouch(InputScheme scheme);
 
 // $A accept, $B back, $Y refresh, $S start, $L and $R the shoulders.
 
