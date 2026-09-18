@@ -106,6 +106,14 @@ void LogMemory(const char* when);
 void WarnIfMemoryLow(const char* where);
 #endif
 
+#if defined(_XENON)
+// True when the dashboard is set to a widescreen television. The console
+// scales whatever it is handed to the mode it is set to, so a 16:9 layout on
+// a 4:3 set arrives letterboxed at three quarters of the height, and the
+// picture inside that is smaller again. Asking lets the layout match the set.
+bool DisplayIsWidescreen();
+#endif
+
 // Bits per second, or 0 where it is not a constraint. Only the Xbox 360
 // answers: its wireless measures around 3.5 Mbit/s.
 uint32_t LinkBitrateCeiling();

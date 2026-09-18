@@ -247,6 +247,16 @@ Transport TakeTransport() { return Transport::None; }
 double TakeSeekRequest() { return -1.0; }
 void SetImmersive(bool) {}   // already the whole screen
 
+// The mode the console is scaling to, which is what the picture lands in,
+// rather than anything about the frame the game hands over.
+bool DisplayIsWidescreen()
+{
+    XVIDEO_MODE mode;
+    memset(&mode, 0, sizeof(mode));
+    XGetVideoMode(&mode);
+    return mode.fIsWideScreen != FALSE;
+}
+
 void LogVideoCapabilities()
 {
     // Nothing to probe. The XDK's video decoder is XMV, meaning WMV9 and
