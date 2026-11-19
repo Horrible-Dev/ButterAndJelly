@@ -639,6 +639,16 @@ void Player::decodeThread()
                 LOGF("[audio] %s", error.c_str());
                 return;
             }
+            // The device opens paused, to be released when the picture
+            // starts. When the picture's cushion filled before the first
+            // sound decoded, which a fast server and a seek make likely,
+            // that release went to a device that did not exist yet. The
+            // audio clock then never moved and the picture froze on its
+            // first frames.
+            if (state_.load() == State::Playing && !paused_.load()) {
+                audio_.setPaused(false);
+                LOGF("[audio] opened after the picture started, released at once");
+            }
         }
         audio_.queue(pcm, bytes);
     };
