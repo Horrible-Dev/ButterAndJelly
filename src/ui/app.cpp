@@ -3963,8 +3963,9 @@ void App::drawNowPlaying()
                             FontSize::Huge, Palette::Text, align);
     y += 56;
     if (!playingItem_.albumArtist.empty()) {
+        // Secondary, not a second accent beside the purple.
         render_.drawTextClipped(playingItem_.albumArtist, textX, y, columnW,
-                                FontSize::Title, Palette::AccentWarm, align);
+                                FontSize::Title, Palette::TextDim, align);
         y += 46;
     }
 
@@ -3993,14 +3994,15 @@ void App::drawNowPlaying()
         filled.w = (int)(track.w * (fraction > 1.0 ? 1.0 : fraction) + 0.5);
         if (filled.w > 0) render_.fillRoundedRect(filled, 3, Palette::Accent);
     }
-    render_.drawText(clock(position), track.x, y + 14, FontSize::Small,
-                     Palette::TextDim);
+    // Body, not Small: under a Huge title the clocks read as a footnote.
+    render_.drawText(clock(position), track.x, y + 14, FontSize::Body,
+                     Palette::Text);
     if (duration > 0.0) {
         render_.drawText(clock(duration - position).insert(0, "-"),
-                         track.x + track.w, y + 14, FontSize::Small,
+                         track.x + track.w, y + 14, FontSize::Body,
                          Palette::TextDim, Align::Right);
     }
-    y += 52;
+    y += 58;
 
     const bool paused = player_ && player_->paused();
     struct Control {
@@ -10760,7 +10762,7 @@ void App::drawDetail()
 
     if (!detailItem_.seriesName.empty()) {
         render_.drawTextClipped(detailItem_.seriesName, textX, y, textW,
-                                FontSize::Body, Palette::AccentWarm);
+                                FontSize::Body, Palette::TextDim);
         y += 34;
     }
 
