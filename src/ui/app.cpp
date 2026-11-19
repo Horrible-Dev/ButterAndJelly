@@ -621,6 +621,13 @@ void App::startup()
 
         std::vector<JfSavedServer> known = JellyfinClient::savedServers();
         const bool haveSession = client_.loadSession();
+        // The network is up; what can take a while now is the server.
+        if (haveSession) {
+            pool_.post([this, known] {
+                savedServers_ = known;   // for the name, ahead of the rest
+                statusLine_   = "Reaching " + activeServerName();
+            });
+        }
 
         // Upgrading from a build that had no list: the session on disk is
         // proof of a server worth listing, so seed it rather than making
@@ -809,8 +816,101 @@ void App::startDiscovery()
         pool_.post([this, found] {
             servers_     = found;
             discovering_ = false;
+            foldInMovedServers();
+
+            // Somebody is waiting on a server that did not answer, and it
+            // has just answered from another of its addresses.
+            if (!pendingReconnect_.empty()) {
+                const std::string waiting = pendingReconnect_;
+                pendingReconnect_.clear();
+                if (answersElsewhere(waiting)) reconnect(waiting);
+            }
         });
     });
+}
+
+// A saved server answering discovery from an address it was never saved
+// under has moved, most often because a router handed it a new one. Its
+// new address joins the old ones, so picking it tries both and keeps the
+// session.
+void App::foldInMovedServers()
+{
+    for (const JfServer& srv : servers_) {
+        bool moved = false;
+        // Already saved under this address, and signed in there: nothing
+        // to do. Saved here but signed out is the trace a move used to
+        // leave, a second entry for the same machine, and is folded too.
+        const JfSavedServer* owner = nullptr;
+        for (const JfSavedServer& saved : savedServers_) {
+            if (ProfileHas(saved, srv.address)) { owner = &saved; break; }
+        }
+        if (owner && !owner->userName.empty()) continue;
+
+        for (const JfSavedServer& saved : savedServers_) {
+            if (&saved == owner || saved.userName.empty()) continue;
+            // By Id. A server saved before Ids were kept goes by its name,
+            // and only when somebody was signed in to it: that is the case
+            // worth saving a sign in for, and the Id is checked again
+            // before any token is sent.
+            const bool byId   = !saved.id.empty() && saved.id == srv.id;
+            const bool byName = saved.id.empty() && !saved.name.empty() &&
+                                saved.name == srv.name;
+            if (!byId && !byName) continue;
+
+            JfSavedServer grown = saved;
+            grown.endpoints.push_back(srv.address);
+            if (owner) {
+                for (const std::string& way : owner->endpoints) {
+                    if (std::find(grown.endpoints.begin(), grown.endpoints.end(),
+                                  way) == grown.endpoints.end()) {
+                        grown.endpoints.push_back(way);
+                    }
+                }
+            }
+            if (grown.id.empty()) grown.id = srv.id;
+            // The duplicate goes first, or remembering would merge into it.
+            const std::string ownerUrl = owner ? owner->url : std::string();
+            if (!ownerUrl.empty()) JellyfinClient::forgetServer(ownerUrl);
+            JellyfinClient::rememberServer(grown);
+            LOGF("[servers] %s is now also at %s", saved.title().c_str(),
+                 srv.address.c_str());
+            moved = true;
+            break;
+        }
+        // The list just changed under the pointers above.
+        if (moved) savedServers_ = JellyfinClient::savedServers();
+    }
+}
+
+bool App::answersElsewhere(const std::string& url) const
+{
+    for (const JfSavedServer& saved : savedServers_) {
+        if (!ProfileHas(saved, url)) continue;
+        for (const JfServer& srv : servers_) {
+            if (!SameAddress(srv.address, url) && ProfileHas(saved, srv.address)) {
+                return true;
+            }
+        }
+        return false;
+    }
+    return false;
+}
+
+void App::reconnect(const std::string& url)
+{
+    for (const JfSavedServer& saved : savedServers_) {
+        if (!ProfileHas(saved, url)) continue;
+        // One address is one more try at it, from where it failed.
+        if (saved.endpoints.size() < 2) break;
+        // Every address it has, with the session carried to whichever
+        // answers. The sheet is the Servers screen's. A copy, because
+        // showServers reloads the list this points into.
+        const JfSavedServer profile = saved;
+        showServers();
+        connectTo(profile);
+        return;
+    }
+    loadLibraries();
 }
 
 std::vector<App::ServerRow> App::serverRows() const
@@ -1205,8 +1305,9 @@ void App::connectTo(const JfSavedServer& profile)
     // The address it was last reached at goes first: on a home network that
     // is the local one, and trying it first is what makes the local one win.
     if (!listed) tries.insert(tries.begin(), profile.url);
+    const std::string expectedId = profile.id;
 
-    pool_.submit([this, tries] {
+    pool_.submit([this, tries, expectedId] {
         std::string reached, reachedName, lastError;
         for (const std::string& url : tries) {
             client_.setServerUrl(url);
@@ -1245,8 +1346,21 @@ void App::connectTo(const JfSavedServer& profile)
         // A token already on disk for this one, still good, means no sign in
         // at all. Checked rather than assumed: a server that has dropped the
         // session should ask, not fail on the first page.
-        const bool resumed = client_.loadSessionFor(reached) &&
-                             client_.sessionValid();
+        bool resumed = client_.loadSessionFor(reached) &&
+                       client_.sessionValid();
+
+        // Nothing kept for this address, but the same server was signed in
+        // at another: it moved, and its token moved with it. The Id is
+        // checked first so a token is never offered to a different server.
+        const bool sameServer = expectedId.empty() ||
+                                client_.serverId() == expectedId;
+        for (size_t i = 0; !resumed && sameServer && i < tries.size(); ++i) {
+            if (SameAddress(tries[i], reached)) continue;
+            client_.setServerUrl(reached);
+            resumed = client_.adoptSessionFrom(tries[i]) &&
+                      client_.sessionValid();
+        }
+        if (!resumed) client_.setServerUrl(reached);
         const bool quick   = resumed ? false : client_.quickConnectEnabled();
 
         pool_.post([this, reached, reachedName, resumed, quick] {
@@ -1259,6 +1373,7 @@ void App::connectTo(const JfSavedServer& profile)
             // profile's addresses rather than replacing them.
             editProfile_.url = reached;
             if (editProfile_.name.empty()) editProfile_.name = reachedName;
+            if (editProfile_.id.empty())   editProfile_.id   = client_.serverId();
             bool held = false;
             for (const std::string& url : editProfile_.endpoints) {
                 if (SameAddress(url, reached)) { held = true; break; }
@@ -2602,6 +2717,7 @@ void App::loadLibraries()
     screen_     = Screen::Browse;
     statusLine_ = "Loading libraries";
     errorLine_.clear();
+    libraryError_.clear();
 
     // Seerr is paired to the library, so a different one brings its own.
     if (seerrPairedWith_ != client_.serverUrl()) {
@@ -2614,12 +2730,18 @@ void App::loadLibraries()
         std::string error;
         std::vector<JfLibrary> libs;
 
-        // macOS fails the request that raises its local network prompt.
+        // macOS fails the request that raises its local network prompt,
+        // and fails it at once. A request that took its time failing met a
+        // server that is off or away, and asking again only makes somebody
+        // wait four times as long to be told so.
+        bool slowFailure = false;
         for (int attempt = 0; attempt < 4; ++attempt) {
             error.clear();
+            const uint64_t started = Platform::NowMs();
             libs = client_.libraries(error);
             if (!libs.empty() || error.empty()) break;
             LOGF("[library] attempt %d: %s", attempt + 1, error.c_str());
+            if (Platform::NowMs() - started > 3000) { slowFailure = true; break; }
             bj::SleepMs(1500);
         }
         LOGF("[library] %lu librarie(s)%s%s", (unsigned long)libs.size(),
@@ -2627,10 +2749,20 @@ void App::loadLibraries()
 
         // Asked here rather than on the way back: the answer is a request,
         // and the main thread is drawing.
-        const bool signedOut = libs.empty() && !client_.sessionValid();
+        const bool signedOut = libs.empty() && !slowFailure &&
+                               !client_.sessionValid();
 
         pool_.post([this, libs, error, signedOut] {
             libraries_    = libs;
+            // Only a failed request: a server that answers with nothing is
+            // a different problem, and says so below.
+            libraryError_ = (libs.empty() && !signedOut) ? error : std::string();
+            if (!libraryError_.empty()) {
+                // It may only have moved. If discovery finds it elsewhere,
+                // this carries on there without anybody pressing anything.
+                pendingReconnect_ = client_.serverUrl();
+                startDiscovery();
+            }
             rebuildSidebar();
             libraryIndex_ = 0;
             if (libs.empty()) {
@@ -6507,6 +6639,24 @@ void App::handleBrowseAction(Action action)
     }
 
     if (handleServiceTabs(action)) return;
+
+    // The server never answered: the page is two buttons, and the bar under
+    // the sidebar is still there for settings or another server.
+    if (serverUnreachable()) {
+        if (action == Action::Refresh ||
+            (action == Action::Accept && !sidebarFocused_)) {
+            reconnect(client_.serverUrl());
+        } else if (action == Action::Options) {
+            showServers();
+        } else {
+            handleSidebarNav(action, true);
+            if (action == Action::Left || action == Action::Back) {
+                sidebarFocused_ = true;
+            }
+        }
+        return;
+    }
+
     if (action == Action::Refresh) {
         switch (curKind_) {
             case LevelKind::Library:  openSidebarEntry(libraryIndex_); break;
@@ -6514,6 +6664,14 @@ void App::handleBrowseAction(Action action)
             case LevelKind::Episodes: loadEpisodes(curSeriesId_, curParentId_,
                                                    curTitle_); break;
             case LevelKind::Folder:   loadFolder(curParentId_, curTitle_); break;
+            case LevelKind::Albums:
+            case LevelKind::Artists:
+            case LevelKind::Genres:
+            case LevelKind::Playlists:
+                if (navStack_.empty()) openSidebarEntry(libraryIndex_);
+                break;
+            case LevelKind::Tracks:
+                break;   // already in hand, from the album or playlist
         }
         return;
     }
@@ -6938,6 +7096,20 @@ bool App::frame()
 
     SDL_Event event;
     while (SDL_PollEvent(&event)) {
+#if defined(__APPLE__) || (defined(__linux__) && !defined(__ANDROID__))
+        // A replay is keys only. A click from whoever is at the desk,
+        // landing on a window that just opened under it, is not part of it.
+        static const bool replaying = std::getenv("BJ_REPLAY") != nullptr;
+        if (replaying && (event.type == SDL_MOUSEBUTTONDOWN ||
+                          event.type == SDL_MOUSEBUTTONUP ||
+                          event.type == SDL_MOUSEMOTION ||
+                          event.type == SDL_MOUSEWHEEL ||
+                          event.type == SDL_FINGERDOWN ||
+                          event.type == SDL_FINGERUP ||
+                          event.type == SDL_FINGERMOTION)) {
+            continue;
+        }
+#endif
         if (event.type == SDL_WINDOWEVENT &&
             (event.window.event == SDL_WINDOWEVENT_MOVED ||
              event.window.event == SDL_WINDOWEVENT_SIZE_CHANGED ||
@@ -7636,6 +7808,10 @@ void App::drawChrome()
                   : "$A  Open      $X  Edit      $Y  Look again";
             break;
         case Screen::Browse:
+            if (serverUnreachable() && !sidebarFocused_) {
+                if (!touch) hints = "$A  Try again      $X  Servers";
+                break;
+            }
             if (onSearchScreen()) {
                 if (touch) break;
                 if (searchOnField_ || searchRows_.empty()) {
@@ -7961,6 +8137,42 @@ void App::drawIcon(SDL_Texture* icon, const SDL_Rect& box, Color tint,
 }
 
 // The server the active source is pointed at.
+bool App::serverUnreachable() const
+{
+    return screen_ == Screen::Browse &&
+           activeSource_ == MediaSource::Jellyfin &&
+           libraries_.empty() && !libraryError_.empty();
+}
+
+void App::drawServerUnreachable()
+{
+    const int left  = contentLeft_ + 40;
+    const int width = std::min(logicalW_ - left - 40, 760);
+    int y = kTopBarHeight + 40;
+
+    render_.drawText("Can't reach " + activeServerName(), left, y,
+                     FontSize::Title, Palette::Text);
+    y += render_.lineHeight(FontSize::Title) + 12;
+    y += render_.drawTextWrapped(
+        "Check that the server is switched on and on the same network, "
+        "then try again.",
+        left, y, width, FontSize::Body, Palette::TextDim, 3);
+    y += 10;
+    // What the network said, for whoever is fixing it. Small, because it
+    // is rarely worded for anybody else.
+    y += render_.drawTextWrapped(libraryError_, left, y, width,
+                                 FontSize::Small, Palette::TextDim, 2);
+    y += 28;
+
+    const int w = 200, h = 56, gap = 16;
+    const SDL_Rect retry   = { left, y, w, h };
+    const SDL_Rect servers = { left + w + gap, y, w, h };
+    noteZone(retry,   Action::Refresh);
+    noteZone(servers, Action::Options);
+    drawButton(retry,   "Try again", true);
+    drawButton(servers, "Servers",   false);
+}
+
 std::string App::activeServerName() const
 {
     switch (activeSource_) {
@@ -10259,7 +10471,7 @@ void App::drawBrowse()
         drawSearchScreen();
         return;
     }
-    const bool searching = false;
+    if (serverUnreachable()) { drawServerUnreachable(); return; }
 
     // ---- grid ----
     if (itemsLoading_) {
@@ -10268,25 +10480,19 @@ void App::drawBrowse()
         return;
     }
     if (items_.empty()) {
-        // Search is not an empty library, and saying so was confusing.
         std::string message;
         Color color = Palette::TextDim;
-        if (searching) {
-            if (!searchTerm_.empty()) {
-                message = searchRunning_
-                    ? "Searching..."
-                    : "Nothing found for \"" + searchTerm_ + "\"";
-            } else if (!keyboardOpen_) {
-                message = "Press A to type";
-            }
-        } else if (!errorLine_.empty()) {
+        if (!errorLine_.empty()) {
             message = errorLine_;
             color  = Palette::Danger;
+        } else if (libraries_.empty() && !statusLine_.empty()) {
+            // Still asking the server for its libraries. Nothing is known
+            // to be empty yet.
+            message = "Connecting to " + activeServerName() + "...";
         } else {
             message = "This library is empty";
         }
-        render_.drawText(message, contentLeft_ + 40,
-                         kTopBarHeight + (searching ? 100 : 40),
+        render_.drawText(message, contentLeft_ + 40, kTopBarHeight + 40,
                          FontSize::Body, color);
         return;
     }

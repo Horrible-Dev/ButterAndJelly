@@ -443,6 +443,7 @@ bool JellyfinClient::ping(std::string& serverNameOut, std::string& error)
     serverNameOut = doc["ServerName"].asString();
     if (serverNameOut.empty()) serverNameOut = "Jellyfin";
     serverName_ = serverNameOut;
+    serverId_   = doc["Id"].asString();
     return true;
 }
 
@@ -500,13 +501,21 @@ void ApplyServerEdit(Profile& profile, void* context)
 
     // Moved to the front rather than appended, so the list reads as most
     // recently used and the one someone wants is the one under the thumb.
+    // The same server is the same entry whichever of its addresses this
+    // came from, or a server that moved would be listed twice.
     for (size_t i = 0; i < servers.size(); ++i) {
-        if (servers[i].url != server.url) continue;
+        bool same = (servers[i].url == server.url) ||
+                    (!server.id.empty() && servers[i].id == server.id);
+        for (size_t e = 0; !same && e < servers[i].endpoints.size(); ++e) {
+            same = (servers[i].endpoints[e] == server.url);
+        }
+        if (!same) continue;
         // A blank field means "no news", not "forget what you knew": most
         // callers only have the one or two things they just learned.
         JfSavedServer merged = server;
         const JfSavedServer& had = servers[i];
         if (merged.name.empty())      merged.name      = had.name;
+        if (merged.id.empty())        merged.id        = had.id;
         if (merged.userName.empty())  merged.userName  = had.userName;
         if (merged.label.empty())     merged.label     = had.label;
         if (merged.seerrUrl.empty())  merged.seerrUrl  = had.seerrUrl;
@@ -754,9 +763,23 @@ bool JellyfinClient::saveSession() const
     JfSavedServer entry;
     entry.url      = serverUrl_;
     entry.name     = serverName_;
+    entry.id       = serverId_;
     entry.userName = userName_;
     rememberServer(entry);
     return wroteAny;
+}
+
+bool JellyfinClient::adoptSessionFrom(const std::string& oldUrl)
+{
+    const std::string here = serverUrl_;
+    if (oldUrl == here) return false;
+    if (!loadSessionFor(oldUrl)) return false;
+    // loadSessionFor took the old address back with the token.
+    serverUrl_ = here;
+    saveSession();
+    LOGF("[auth] carried the session from %s to %s", oldUrl.c_str(),
+         here.c_str());
+    return true;
 }
 
 bool JellyfinClient::loadSessionFor(const std::string& serverUrl)

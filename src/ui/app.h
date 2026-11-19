@@ -352,6 +352,20 @@ private:
     // chevron is.
     void drawCross(const SDL_Rect& box, Color c);
     std::string activeServerName() const;
+    // Signed in, but the libraries request never got an answer: the server
+    // is off or out of reach, which is not the same as having nothing.
+    bool serverUnreachable() const;
+    void drawServerUnreachable();
+    std::string libraryError_;
+    // Saved servers found at an address they were not saved under.
+    void foldInMovedServers();
+    // Whether discovery heard this saved server at one of its other
+    // addresses.
+    bool answersElsewhere(const std::string& url) const;
+    // Back to a saved server by any of its addresses.
+    void reconnect(const std::string& url);
+    // The server that stopped answering, while discovery looks for it.
+    std::string pendingReconnect_;
     // Who the request server is signed in as, and where, in one line.
     std::string requestServerSummary() const;
     // Checks the address and account on a copy, so a failure leaves the

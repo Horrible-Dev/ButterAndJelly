@@ -46,6 +46,7 @@ JfSavedServer ServerFrom(const JsonValue& entry)
     server.url        = entry.str("url");
     server.name       = entry.str("name");
     server.label      = entry.str("label");
+    server.id         = entry.str("id");
     server.userName   = entry.str("userName");
     server.face       = entry["face"].asInt(0);
     server.tint       = entry["tint"].asInt(0);
@@ -79,6 +80,8 @@ void WriteServer(FILE* fp, const JfSavedServer& server, const char* indent,
                  JsonEscape(server.name).c_str());
     std::fprintf(fp, "%s  \"label\": \"%s\",\n", indent,
                  JsonEscape(server.label).c_str());
+    std::fprintf(fp, "%s  \"id\": \"%s\",\n", indent,
+                 JsonEscape(server.id).c_str());
     std::fprintf(fp, "%s  \"userName\": \"%s\",\n", indent,
                  JsonEscape(server.userName).c_str());
     std::fprintf(fp, "%s  \"face\": %d,\n", indent, server.face);

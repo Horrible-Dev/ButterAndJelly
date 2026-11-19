@@ -33,6 +33,10 @@ struct JfSavedServer {
 
     std::string name;       // what the server calls itself
     std::string label;      // what its owner calls it, if anything
+    // The server's own Id, the same at every address. How a server that
+    // has changed address is still recognised as this one. Empty for one
+    // saved before it was kept.
+    std::string id;
     std::string userName;   // who was signed in, empty if nobody is
 
     // Indices into the UI's own tables; meaningless to the protocol.
@@ -284,6 +288,13 @@ public:
     bool ping(std::string& serverNameOut, std::string& error);
     // What the last ping or sign-in said this server calls itself.
     std::string serverName() const { return serverName_; }
+    // And its Id, which does not change when its address does.
+    std::string serverId() const { return serverId_; }
+    // The token kept for another address of the same server, carried over
+    // to the address now set. For a server that has moved: the token
+    // belongs to the server, not to where it was. Only call once the server
+    // at the new address has been checked to be the same one.
+    bool adoptSessionFrom(const std::string& oldUrl);
 
     // Newest use first. Written whenever a session is saved.
     static std::vector<JfSavedServer> savedServers();
@@ -554,6 +565,7 @@ private:
     std::string userId_;
     std::string userName_;
     std::string serverName_;
+    std::string serverId_;
     std::string deviceId_;
 
     std::string qcSecret_;
