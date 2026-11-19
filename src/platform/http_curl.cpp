@@ -7,6 +7,8 @@
 // shipped inside the .wuhb.
 
 #include "core/http.h"
+#include "core/text.h"
+#include "core/thread.h"
 #include "core/log.h"
 #include "core/platform.h"
 
@@ -16,7 +18,6 @@
 #include <cstdlib>
 #include <atomic>
 #include <cstring>
-#include <mutex>
 
 #ifdef __WIIU__
 #include <netinet/in.h>
@@ -26,12 +27,21 @@
 #include <sys/socket.h>
 #endif
 
+#ifdef _XBOX
+#include "platform/tls_xdk.h"
+#endif
+
 namespace {
 
 bool  g_initialized = false;
 std::atomic<bool> g_abort{false};
 long  g_timeoutSeconds = 30;
 std::string g_caBundlePath;   // empty => rely on the system store
+#ifdef _XBOX
+// The console's mbedTLS has no file access, so certificates go over as
+// bytes rather than as a path it cannot open.
+std::string g_caBundle;
+#endif
 
 size_t WriteToString(char* ptr, size_t size, size_t nmemb, void* userdata)
 {
@@ -44,6 +54,22 @@ size_t WriteToFile(char* ptr, size_t size, size_t nmemb, void* userdata)
 {
     auto* fp = static_cast<FILE*>(userdata);
     return fwrite(ptr, size, nmemb, fp) * size;
+}
+
+// Text only, and trimmed: the data types carry the payload, which does not
+// belong in a log people paste into a chat.
+int TraceToLog(CURL* curl, curl_infotype type, char* text, size_t length,
+               void* userdata)
+{
+    (void)curl;
+    (void)userdata;
+    if (type != CURLINFO_TEXT) return 0;
+
+    while (length > 0 && (text[length - 1] == '\n' || text[length - 1] == '\r')) {
+        --length;
+    }
+    if (length > 0) LOGV("[curl] %.*s", (int)length, text);
+    return 0;
 }
 
 struct SinkCtx {
@@ -84,10 +110,16 @@ int ConfigureSocket(void*, curl_socket_t socket, curlsocktype)
 }
 #endif
 
-// Lets a transfer be cut short. Returning non-zero makes curl abort.
-int AbortProgressCallback(void*, curl_off_t, curl_off_t, curl_off_t, curl_off_t)
+// Lets a transfer be cut short. Returning non-zero makes curl abort. Called
+// even while nothing is arriving, which is the only way out of a server that
+// accepts the connection and then goes quiet.
+int AbortProgressCallback(void* userdata, curl_off_t, curl_off_t,
+                          curl_off_t, curl_off_t)
 {
-    return g_abort.load() ? 1 : 0;
+    if (g_abort.load()) return 1;
+    const Http::HttpAliveFn* alive = (const Http::HttpAliveFn*)userdata;
+    if (alive && *alive && !(*alive)()) return 1;
+    return 0;
 }
 
 // Applies the settings every request shares.
@@ -118,9 +150,25 @@ void ApplyCommonOptions(CURL* curl, const std::string& url)
     curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "");   // gzip if built in
     curl_easy_setopt(curl, CURLOPT_USERAGENT, kAppUserAgent);
 
+    if (Log::Verbose()) {
+        curl_easy_setopt(curl, CURLOPT_DEBUGFUNCTION, TraceToLog);
+        curl_easy_setopt(curl, CURLOPT_VERBOSE, 1L);
+    }
+
+#ifdef _XBOX
+    if (!g_caBundle.empty()) {
+        curl_blob blob;
+        blob.data  = (void*)g_caBundle.data();
+        blob.len   = g_caBundle.size();
+        blob.flags = CURL_BLOB_NOCOPY;   // outlives every transfer
+        curl_easy_setopt(curl, CURLOPT_CAINFO_BLOB, &blob);
+    }
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, g_caBundle.empty() ? 0L : 1L);
+#else
     if (!g_caBundlePath.empty()) {
         curl_easy_setopt(curl, CURLOPT_CAINFO, g_caBundlePath.c_str());
     }
+#endif
 #ifdef __WIIU__
     // The console has no clock guarantee before the user sets it, and a
     // skewed clock makes every certificate look expired. Verifying the host
@@ -170,7 +218,9 @@ size_t WatchForLength(char* data, size_t size, size_t nmemb, void* userp)
             if (ch >= 'A' && ch <= 'Z') ch = (char)(ch - 'A' + 'a');
         }
         if (lower.compare(0, sizeof(kName) - 1, kName) == 0) {
-            const long long length = atoll(line.c_str() + sizeof(kName) - 1);
+            const char* at = line.c_str() + sizeof(kName) - 1;
+            while (*at == ' ' || *at == '\t') ++at;
+            const long long length = bj::ParseDigits(at);
             if (length > 0) {
                 watch->told = true;
                 (*watch->fn)(length);
@@ -242,10 +292,17 @@ namespace Http {
 
 bool Init()
 {
-    static std::once_flag once;
+    // Not std::call_once: the consoles' libc++ has no __call_once to link
+    // against.
+    static bj::Mutex guard;
+    static bool done = false;
     static bool result = false;
 
-    std::call_once(once, [] {
+    bj::ScopedLock held(guard);
+    if (done) return result;
+    done = true;
+
+    [&] {
 #ifdef __WIIU__
         // Bring the console's network interface up before curl touches a
         // socket. These return NNResult, not an errno-style int.
@@ -276,6 +333,11 @@ bool Init()
                  (ip >> 8) & 0xFF, ip & 0xFF);
         }
 #endif
+#ifdef _XBOX
+        // mbedTLS needs its locks before the first handshake, so before
+        // curl is initialized at all.
+        bj::XdkTlsInit();
+#endif
         if (curl_global_init(CURL_GLOBAL_ALL) != CURLE_OK) {
             LOGF("[http] curl_global_init failed");
             return;
@@ -285,10 +347,38 @@ bool Init()
         if (!bundle.empty() && Platform::FileExists(bundle)) {
             g_caBundlePath = bundle;
         }
+#ifdef _XBOX
+        if (!g_caBundlePath.empty()) {
+            const std::string native = Platform::NativePath(g_caBundlePath);
+            if (FILE* fp = std::fopen(native.c_str(), "rb")) {
+                char chunk[8192];
+                size_t got;
+                while ((got = std::fread(chunk, 1, sizeof(chunk), fp)) > 0) {
+                    g_caBundle.append(chunk, got);
+                }
+                std::fclose(fp);
+            }
+            if (g_caBundle.empty()) {
+                LOGF("[http] could not read %s; https will not verify",
+                     native.c_str());
+            } else {
+                LOGF("[http] %u bytes of certificates loaded",
+                     (unsigned)g_caBundle.size());
+            }
+        }
+#endif
+
+        const curl_version_info_data* built = curl_version_info(CURLVERSION_NOW);
+        LOGF("[http] curl %s, %s", built->version,
+             built->ssl_version ? built->ssl_version : "no TLS");
+        if (!bundle.empty() && g_caBundlePath.empty()) {
+            LOGF("[http] no certificates at %s, so https:// will not verify",
+                 bundle.c_str());
+        }
 
         g_initialized = true;
         result = true;
-    });
+    }();
 
     return result;
 }
@@ -397,9 +487,16 @@ bool GetToFile(const std::string& url,
                const std::string& path,
                const HttpHeaders& headers)
 {
-    const std::string tmp = path + ".part";
+    // Renamed into place so an interrupted transfer leaves no truncated
+    // image. Through NativePath: a console wanting backslashes just fails
+    // to open the file.
+    const std::string tmp  = Platform::NativePath(path + ".part");
+    const std::string dest = Platform::NativePath(path);
     FILE* fp = std::fopen(tmp.c_str(), "wb");
-    if (!fp) return false;
+    if (!fp) {
+        LOGF("[http] cannot write %s", tmp.c_str());
+        return false;
+    }
 
     CURL* curl = curl_easy_init();
     if (!curl) { std::fclose(fp); std::remove(tmp.c_str()); return false; }
@@ -417,7 +514,9 @@ bool GetToFile(const std::string& url,
         std::remove(tmp.c_str());
         return false;
     }
-    if (std::rename(tmp.c_str(), path.c_str()) != 0) {
+    // The XDK's rename will not replace an existing file.
+    std::remove(dest.c_str());
+    if (std::rename(tmp.c_str(), dest.c_str()) != 0) {
         std::remove(tmp.c_str());
         return false;
     }
@@ -427,11 +526,14 @@ bool GetToFile(const std::string& url,
 HttpResponse GetStreaming(const std::string& url,
                           const HttpSink& sink,
                           const HttpHeaders& headers,
-                          const HttpLengthFn& onLength)
+                          const HttpLengthFn& onLength,
+                          const HttpAliveFn& keepGoing)
 {
     HttpResponse resp;
     CURL* curl = curl_easy_init();
     if (!curl) { resp.error = "curl_easy_init failed"; return resp; }
+
+    if (keepGoing) curl_easy_setopt(curl, CURLOPT_XFERINFODATA, &keepGoing);
 
     LengthWatch watch{ &onLength, false };
     if (onLength) {

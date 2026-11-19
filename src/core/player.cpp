@@ -484,7 +484,11 @@ void Player::streamFrom(const std::string& masterUrl, double startSeconds)
                     data.insert(data.end(), bytes, bytes + length);
                     return true;
                 },
-                headers);
+                headers, nullptr,
+                // A server that accepts the connection and then sends
+                // nothing never reaches the sink, and close() waits on this
+                // thread: without this, Stop hangs for the whole timeout.
+                [this] { return !stopping_.load(); });
             fetchMs = Platform::NowMs() - fetchStart;
 
             // A 206 that starts elsewhere would splice the wrong bytes in.
@@ -516,6 +520,14 @@ void Player::streamFrom(const std::string& masterUrl, double startSeconds)
             LOGF("[net] segment %lu attempt %d failed (status %ld): %s",
                  (unsigned long)index, attempt + 1, response.status,
                  response.error.c_str());
+            // A refusal is an answer. Only a transient one is worth asking
+            // again: 408 and 429 say so, and a 5xx may be a transcode still
+            // starting. Anything else in the 4xx range will say the same
+            // thing three more times.
+            if (response.status >= 400 && response.status < 500 &&
+                response.status != 408 && response.status != 429) {
+                break;
+            }
             // Seconds, not milliseconds: the segment is still being written,
             // and the queue holds a minute, so waiting costs nothing.
             bj::SleepMs(1000 * (attempt + 1));
@@ -787,9 +799,9 @@ void Player::pushFrame(const Nv12View& view)
         }
     }
 
-    // Copy outside the lock. This is the one unavoidable copy per frame --
-    // the decoder is about to overwrite its buffer, and holding the mutex
-    // across it would stall the thread trying to display a frame.
+    // Copy outside the lock: the decoder is about to overwrite its buffer,
+    // and holding the mutex across the copy would stall whichever thread is
+    // trying to display a frame.
     frame.copyFrom(view);
 
     bj::ScopedLock lock(mutex_);

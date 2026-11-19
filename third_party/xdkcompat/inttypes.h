@@ -1,17 +1,13 @@
 /* inttypes.h for the Xbox 360 XDK.
  *
- * The XDK's CRT predates C99 and clang's own copy refuses to serve MSVC, so
- * this supplies what portable C actually reaches for: the fixed-width types,
- * and the PRI and SCN format macros that FFmpeg uses throughout.
+ * The XDK's CRT predates C99 and clang's own copy refuses to serve MSVC.
+ * Widths follow this ABI, 32-bit long and 64-bit long long, so the 64-bit
+ * conversions spell themselves "ll", not "l".
  *
- * The widths are the ones this ABI uses -- 32-bit long, 64-bit long long --
- * so the 64-bit conversions spell themselves "ll", not "l".
- *
- * A caution that is not obvious: printf on this console cannot actually carry
- * a 64-bit argument, because clang splits one across two argument slots where
- * the XDK's own compiler passes one register. PRId64 will compile and produce
- * nonsense. See src/core/text.h. It is here so FFmpeg's logging compiles, not
- * because it works.
+ * The trap: printf here cannot carry a 64-bit argument at all, because clang
+ * splits one across two slots where the XDK's compiler passes one register.
+ * PRId64 compiles and prints nonsense. See src/core/text.h. This exists so
+ * FFmpeg's logging compiles, not because it works.
  */
 #ifndef OXDK360_COMPAT_INTTYPES_H
 #define OXDK360_COMPAT_INTTYPES_H

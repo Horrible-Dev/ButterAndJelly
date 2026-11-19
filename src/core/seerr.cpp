@@ -293,6 +293,20 @@ std::string SeerrClient::GuessAddressFor(const JellyfinClient& jellyfin)
 {
     const std::string host = jellyfin.serverHost();
     if (host.empty()) return "";
+
+    // A Jellyfin named without a port is behind a proxy, and a proxy does
+    // not also hand out 5055 on that name. Guessing costs a connect timeout
+    // every launch and never succeeds.
+    std::string after = jellyfin.serverUrl();
+    const size_t scheme = after.find("://");
+    if (scheme != std::string::npos) after = after.substr(scheme + 3);
+    const size_t slash = after.find('/');
+    if (slash != std::string::npos) after = after.substr(0, slash);
+    if (after.find(']') == std::string::npos &&
+        after.rfind(':') == std::string::npos) {
+        return "";
+    }
+
     // 5055 is the port Seerr ships with.
     return "http://" + host + ":5055";
 }

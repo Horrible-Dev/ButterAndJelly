@@ -69,8 +69,8 @@ enum class Screen {
     Servers,        // every server, found or kept, and how to sign into one
     Home,           // rows: carry on watching, next up, recently added
     Browse,         // sidebar of libraries + poster grid
-    Settings,       // server, account, quality, about
     Profile,        // who is watching: region, services, key, servers
+    Settings,       // playback, audio, video, request server, diagnostics
     About,          // credits and third party notices
     Detail,         // one item
     Playing,        // video on screen
@@ -304,12 +304,19 @@ private:
     // signs in or picks a live session back up.
     void connectTo(const JfSavedServer& profile);
     void openEditSheet(int savedIndex);
+    std::string manualUrl() const;
+    std::string manualHost_;
+    // Optional: a proxied server answers on the protocol's own port, and
+    // naming one there is how you fail to reach it.
+    std::string manualPort_;
+    bool        manualSecure_ = BJ_HAS_TLS;
     void closeSheet();
     void keepEditedProfile();
     // The rows of whichever sheet is open, built the same way as the list.
     struct SheetRow {
         enum class Kind {
-            Heading, Note, SchemeSecure, SchemeInsecure,
+            Heading, Note,
+            ManualScheme, ManualHost, ManualPort, ManualGo,
             SignInUser, SignInPassword, SignInGo, SignInCode, SignInRetryCode,
             EditName, EditFace, EditTint, EditEndpoint, EditAddEndpoint,
             EditSeerrMode, EditSeerrAddress, EditSignOut, EditForget, EditDone
@@ -342,7 +349,6 @@ private:
     // chevron is.
     void drawCross(const SDL_Rect& box, Color c);
     std::string activeServerName() const;
-    void commitManualServer();
     // Setting up the request server: address, then the same Quick Connect
     // the Jellyfin side uses, so there is no key to type.
     std::string requestServerSummary() const;
@@ -469,7 +475,7 @@ private:
         JellyfinServer, JellyfinAccount,
         RequestAlongside, RequestPaired, RequestElsewhere,
         RequestAddress, RequestUser, RequestPassword, RequestTest, RequestSave,
-        Display, Playback, VideoBitrate, Framerate,
+        Display, VideoMode, Playback, VideoBitrate, Framerate,
         AudioFormat, AudioBitrate, VideoAudioWhenLocked,
         Diagnostics, DiagnosticsNote, About,
     };
@@ -525,13 +531,6 @@ private:
                        const std::vector<JfItem>& elsewhere);
     void searchTyped(const std::string& term);
     // One button in a touch action row.
-    struct ActionButton {
-        const char* label;
-        Action      action;
-        bool        primary;
-    };
-    int  drawActionRow(const ActionButton* buttons, int count, int x, int y,
-                       int width);
     void drawDetail();
     // Returns the height it used, or 0 where the item has no backdrop.
     int  drawDetailHero(bool stacked);
@@ -543,7 +542,34 @@ private:
     int  drawSimilarShelf(int top);
     // The record above its tracks. Returns the height it used.
     int  drawAlbumHeader(int top, int left, int width);
-    int  trackHeaderHeight() const;
+    // What the dashboard allows, which is what SDL enumerates.
+    std::vector<SDL_DisplayMode> videoModes() const;
+    std::string videoModeLabel() const;
+
+    int  trackHeaderHeight();
+
+    // The row of circles under a title. Built once and read by both the
+    // drawing and the stick, because two copies of a list drift.
+    struct DetailDeed {
+        const char*   icon  = nullptr;
+        const char*   label = "";
+        Action        action = Action::None;
+        HitZone::Kind kind  = HitZone::Kind::Action;
+        bool          primary = false;
+        bool          lit     = false;
+        SDL_Texture*  image   = nullptr;   // drawn instead of `icon`
+    };
+    static constexpr int kMaxDetailDeeds = 6;
+    int  detailDeeds(DetailDeed* out) const;
+    void activateDetailDeed(const DetailDeed& deed);
+    void toggleDetailFavorite();
+    void toggleDetailWatched();
+    void requestDetailItem();
+    int  detailActionFocus_ = 0;
+    // Worked out by updateLayoutSize on a handheld, where the frame is
+    // scaled rather than given a logical size.
+    int  androidUnitsW_ = 0;
+    int  androidUnitsH_ = 0;
     void clampDetailScroll();
     void drawPlayer();
     void drawToast();
@@ -608,7 +634,6 @@ private:
 
     // An address typed with no scheme. Kept rather than guessed: guessing
     // puts a plain request in front of a server that only answers TLS.
-    std::string              pendingAddress_;
 
     bool                     bottomBarFocused_ = false;
     int                      bottomTab_ = 0;
@@ -616,6 +641,9 @@ private:
     // What the server thinks is like the item being looked at, fetched
     // behind the detail screen and empty until it lands.
     std::vector<JfItem>      detailSimilar_;
+    // Tile the stick is on, or -1 for the page, where the buttons mean
+    // what they always mean. Without a pointer there is no other way in.
+    int                      detailSimilarFocus_ = -1;
 
     // ---- search ---------------------------------------------------------
     // Grouped by what can be done with them, in draw order. An empty group
@@ -695,7 +723,19 @@ private:
     int                      serversViewHeight_ = 0;
 
     // A panel over the Servers list, not a screen of its own.
-    enum class ServerSheet { None, Scheme, SignIn, Edit };
+    enum class ServerSheet { None, Manual, SignIn, Edit };
+
+    // Every address in the app is entered here, split into its three
+    // parts: a console keyboard makes "http://192.168.1.10:8096" a long
+    // walk.
+    enum class AddressFor { NewServer, Endpoint, ProfileSeerr, RequestServer };
+    void openManualSheet(AddressFor purpose, const std::string& seed,
+                         ServerSheet back);
+    void commitManualSheet();
+    void seedManualFrom(const std::string& url);
+    AddressFor  manualFor_    = AddressFor::NewServer;
+    ServerSheet manualReturn_ = ServerSheet::None;
+
     ServerSheet              sheet_ = ServerSheet::None;
     int                      sheetRow_ = 0;
     float                    sheetScrollPx_ = 0.0f;
@@ -809,10 +849,12 @@ private:
     // Search
     std::string searchTerm_;
     // What the on-screen keyboard is collecting.
-    enum class KeyboardFor { Search, ServerAddress, SignInUser, SignInPassword,
-                            RequestServerAddress, RequestUser, RequestPassword,
-                            ServerLabel, ServerEndpoint, ServerSeerr,
-                            ProfileName, TmdbKey };
+    // Addresses go through ManualHost and ManualPort wherever they are
+    // headed; the rest are fields that are only ever one thing.
+    enum class KeyboardFor { Search, ManualHost, ManualPort,
+                            SignInUser, SignInPassword,
+                            RequestUser, RequestPassword,
+                            ServerLabel, ProfileName, TmdbKey };
     // `seed` prefills the field.
     void beginTextEntry(KeyboardFor purpose,
                         const std::string& seed = std::string());
@@ -826,6 +868,7 @@ private:
     bool typingDirect_ = false;
     int  keyRow_ = 0;
     int  keyCol_ = 0;
+    bool keyShift_ = false;
     std::atomic<bool> searchRunning_{ false };
 
     // The level currently on screen.

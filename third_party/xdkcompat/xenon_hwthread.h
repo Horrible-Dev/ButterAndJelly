@@ -4,9 +4,9 @@
  * The console has three physical cores of two hardware threads each,
  * numbered 0-1, 2-3 and 4-5. A thread created here does NOT get placed on an
  * idle one: it runs wherever its creator was running and stays there. Since
- * everything descends from main, everything ends up on hardware thread 0 --
- * six ways of parallelism collapsed onto one, silently, with no error and no
- * symptom other than being slow.
+ * everything descends from main, everything lands on hardware thread 0, six
+ * ways of parallelism collapsed onto one with no error and no symptom other
+ * than being slow.
  *
  * XSetThreadProcessor is what moves them. It is exported from xapilib but the
  * headers in this XDK extract do not declare it, so it is declared here.

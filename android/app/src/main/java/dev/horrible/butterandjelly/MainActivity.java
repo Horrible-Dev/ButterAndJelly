@@ -31,29 +31,11 @@ public class MainActivity extends SDLActivity {
             @Override
             public WindowInsets onApplyWindowInsets(View view, WindowInsets insets) {
                 view.setPadding(0, immersive ? 0 : topInset(insets), 0, 0);
-                claimDrawerEdge(view);
                 return insets;
             }
         });
 
         applyImmersive();
-    }
-
-    // The drawer opens on a swipe from the left edge, which is the strip
-    // gesture navigation takes for Back. Without this the system wins and
-    // the swipe never reaches the app. Android caps the total height an app
-    // may claim, so this asks for the content area and not the whole side.
-    // Back still works from the right edge.
-    private void claimDrawerEdge(View view) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return;
-        int w = view.getWidth();
-        int h = view.getHeight();
-        if (w <= 0 || h <= 0) return;
-
-        int strip = Math.round(28f * getResources().getDisplayMetrics().density);
-        java.util.List<android.graphics.Rect> rects = new java.util.ArrayList<>();
-        rects.add(new android.graphics.Rect(0, 0, strip, h));
-        view.setSystemGestureExclusionRects(rects);
     }
 
     // Reinstalling the same version has to count as a change, or a

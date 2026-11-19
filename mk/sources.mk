@@ -77,7 +77,7 @@ BJ_XENON := \
     src/platform/xenon/platform_xenon.cpp \
     src/platform/xenon/oxdk360_shim.c \
     src/platform/video_decoder_ffmpeg1.cpp \
-    src/platform/http_sockets.cpp
+    src/platform/http_curl.cpp
 
 # Vendored, and built straight into the Makefile targets. CMake compiles it
 # as a library of its own instead, so it is not in BJ_CORE.

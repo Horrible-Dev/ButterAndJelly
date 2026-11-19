@@ -141,9 +141,10 @@ std::string AssetDir() { Init(); return g_assetDir; }
 
 std::string CaBundlePath()
 {
-    // The XDK has its own certificate handling and this build talks to a
-    // server on the local network over plain HTTP, so nothing is shipped.
-    return "";
+    // No certificate store on this console, so the bundle ships beside
+    // the XEX.
+    Init();
+    return g_assetDir + "\\cacert.pem";
 }
 
 std::string NativePath(const std::string& path)

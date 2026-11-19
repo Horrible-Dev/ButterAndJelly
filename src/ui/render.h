@@ -72,6 +72,10 @@ public:
     // Returns the height actually used.
     int  drawTextWrapped(const std::string& text, int x, int y, int maxWidth,
                          FontSize size, Color c, int maxLines = 3);
+    // What drawTextWrapped would return, without drawing. For laying out
+    // around a block whose height depends on how the words fall.
+    int  wrappedHeight(const std::string& text, int maxWidth, FontSize size,
+                       int maxLines = 3);
     // Single line, ellipsised to fit. Returns the width drawn.
     int  drawTextClipped(const std::string& text, int x, int y, int maxWidth,
                          FontSize size, Color c, Align align = Align::Left);

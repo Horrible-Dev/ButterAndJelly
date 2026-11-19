@@ -10,6 +10,7 @@
 #include <string>
 #include <vector>
 
+#include "core/features.h"
 #include "core/jellyfin.h"
 
 // One streaming service, as the provider list gave it back.
@@ -49,6 +50,19 @@ struct Profile {
     std::string tmdbKey;
 
     std::vector<JfSavedServer> servers;
+
+    // How this person likes things played. Kept here rather than beside the
+    // window geometry because two people sharing a television want their own
+    // answers. A machine that cannot reach the height asked for clamps it at
+    // the point of use: the number is a wish, not a promise.
+    int  playbackHeight = BJ_DEFAULT_PLAYBACK_HEIGHT;
+    int  videoBitrate   = 0;
+    int  maxFramerate   = 0;
+    int  audioBitrate   = 192;
+    bool videoAudioWhenLocked = false;
+    // False for a profile written before these lived here, which is how the
+    // values kept beside the window geometry find their way over once.
+    bool playbackSet = false;
 
     // Exact, never by name. See the comment on WatchService.
     bool subscribesTo(int serviceId) const {

@@ -648,6 +648,15 @@ int Renderer::drawTextClipped(const std::string& text, int x, int y,
     return textWidth(out, size);
 }
 
+int Renderer::wrappedHeight(const std::string& text, int maxWidth,
+                            FontSize size, int maxLines)
+{
+    // The same pass with nothing drawn, so a layout measured here and drawn
+    // later cannot disagree with itself.
+    return drawTextWrapped(text, 0, 0, maxWidth, size, Color{0, 0, 0, 0},
+                           maxLines);
+}
+
 int Renderer::drawTextWrapped(const std::string& text, int x, int y,
                               int maxWidth, FontSize size, Color c, int maxLines)
 {

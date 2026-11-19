@@ -1102,7 +1102,13 @@ JellyfinClient::lyrics(const std::string& itemId)
     std::string error;
     const std::string body =
         getJson("/Audio/" + Http::UrlEncode(itemId) + "/Lyrics", "", error);
-    if (body.empty()) return out;
+    // A track with none and a request that failed both come back empty, and
+    // the difference is the difference between nothing to show and a bug.
+    if (body.empty()) {
+        LOGV("[lyrics] %s: %s", itemId.c_str(),
+             error.empty() ? "none on the server" : error.c_str());
+        return out;
+    }
 
     JsonDoc doc(body);
     for (const JsonValue& line : doc["Lyrics"].items()) {
@@ -1509,11 +1515,12 @@ int JellyfinClient::VideoBitrateFor(int height)
 {
     // Roughly what these sizes want for live action at h264, generous rather
     // than tight.
-    int bitrate = 8000000;
-    if (height <= 360)      bitrate = 1500000;
-    else if (height <= 480) bitrate = 2500000;
-    else if (height <= 576) bitrate = 3500000;
-    else if (height <= 720) bitrate = 5000000;
+    int bitrate = 30000000;                      // 4K and anything above it
+    if (height <= 360)       bitrate = 1500000;
+    else if (height <= 480)  bitrate = 2500000;
+    else if (height <= 576)  bitrate = 3500000;
+    else if (height <= 720)  bitrate = 5000000;
+    else if (height <= 1080) bitrate = 12000000;
 
     // Except when the link cannot carry it. Asking for more than arrives is
     // worse than asking for less: the picture stays the same size either way,
@@ -1554,6 +1561,12 @@ std::string JellyfinClient::videoHlsUrl(const PlaybackPlan& plan, int maxHeight,
         level   = kForcedVideoLevel;
     }
 
+    // Only an H.264 source can be handed over as it is. Anything else means
+    // the server encodes, whatever was asked for.
+    const bool sourceIsAvc = plan.videoCodec.empty() ||
+                             plan.videoCodec == "h264" ||
+                             plan.videoCodec == "avc";
+
     std::string url = serverUrl_ + "/Videos/" +
                       Http::UrlEncode(plan.mediaSourceId) + "/master.m3u8";
     url += "?mediaSourceId=" + Http::UrlEncode(plan.mediaSourceId);
@@ -1573,9 +1586,6 @@ std::string JellyfinClient::videoHlsUrl(const PlaybackPlan& plan, int maxHeight,
     // client has already told the server to re-encode, so pinning it to the
     // source's profile constrains the encoder for nothing and it can refuse
     // outright, and an HEVC profile name means nothing to the H.264 encoder.
-    const bool sourceIsAvc = plan.videoCodec.empty() ||
-                             plan.videoCodec == "h264" ||
-                             plan.videoCodec == "avc";
     if (maxHeight <= 0 && sourceIsAvc) {
         url += "&profile=" + Http::UrlEncode(profile);
         url += "&level="   + bj::ToString(level);
@@ -1589,6 +1599,14 @@ std::string JellyfinClient::videoHlsUrl(const PlaybackPlan& plan, int maxHeight,
         // A bitrate the viewer chose wins over the one the height implies.
         const int bitrate = prefs_.videoBitrate > 0 ? prefs_.videoBitrate * 1000
                                                     : VideoBitrateFor(maxHeight);
+        url += "&videoBitRate=" + bj::ToString(bitrate);
+    } else if (!sourceIsAvc) {
+        // No ceiling, but no copy either: the server is encoding and will
+        // pick for itself if nothing is said, and what it picks is the
+        // bottom of its ladder. Ask for the source's own size.
+        const int height  = plan.height > 0 ? plan.height : 1080;
+        const int bitrate = prefs_.videoBitrate > 0 ? prefs_.videoBitrate * 1000
+                                                    : VideoBitrateFor(height);
         url += "&videoBitRate=" + bj::ToString(bitrate);
     }
     if (kMaxVideoWidth > 0) {

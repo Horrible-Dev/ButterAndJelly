@@ -19,6 +19,9 @@ struct Settings {
 
     // 0 is direct: nothing is re-encoded. Anything else is a height to
     // transcode down to, clamped per console to what it can decode.
+    // Read for as long as a profile written before the move might still be
+    // on disk, and never written back: these belong to the person now, in
+    // core/profile.h.
     int playbackHeight = BJ_DEFAULT_PLAYBACK_HEIGHT;
 
     // kbit/s, or 0 to let the height decide.
@@ -53,6 +56,12 @@ struct Settings {
     }
 
     // Where the window was last left, size and corner. Zero until stored.
+    // The video mode to ask for, or zero to take whatever the dashboard is
+    // set to. Only the original Xbox offers a choice; everything else has
+    // one screen and no say in it.
+    int videoModeW = 0;
+    int videoModeH = 0;
+
     int windowWidth  = 0;
     int windowHeight = 0;
     int windowX      = 0;

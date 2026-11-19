@@ -125,11 +125,26 @@ inline constexpr const char* kAudioCodecs = BJ_AUDIO_CODECS;
   #define BJ_MAX_BITRATE 0        // no ceiling
 #endif
 
-// Both Xboxes go through plain sockets with no TLS library behind them.
-#if defined(_XBOX)
+// Only the original Xbox has no TLS library behind it.
+#if defined(_XBOX) && !defined(_XENON)
   #define BJ_HAS_TLS 0
 #else
   #define BJ_HAS_TLS 1
+#endif
+
+// Whether the screen has more than one mode to it. The original Xbox takes
+// its from the dashboard, and a composite set and a component one want
+// different answers.
+#if defined(_XBOX) && !defined(_XENON)
+  #define BJ_VIDEO_MODES 1
+  // The tallest mode this machine will actually run. A 1920x1080 front
+  // buffer is over 8MB of a stock 64MB console, doubled, before a frame
+  // queue or a poster. 1080i is not offered rather than offered and
+  // quietly swapped for something else.
+  #define BJ_VIDEO_MODE_MAX_H 720
+#else
+  #define BJ_VIDEO_MODES 0
+  #define BJ_VIDEO_MODE_MAX_H 0      // no ceiling
 #endif
 
 // Whether there is somewhere to send a link.

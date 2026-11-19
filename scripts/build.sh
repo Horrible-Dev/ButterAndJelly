@@ -159,6 +159,7 @@ package_xenon() {
     cp assets/icons/jellyfin.png assets/icons/seerr.png \
        assets/icons/menu.png assets/icons/tomato.png \
        "$stage/butterandjelly/icons/"
+    cp assets/cacert.pem "$stage/butterandjelly/"
     cp packaging/server.txt.example packaging/seerr.txt.example "$stage/butterandjelly/"
     (cd "$OUT" && rm -f "butterandjelly-$VERSION-xbox360.zip" &&
      zip -qr "butterandjelly-$VERSION-xbox360.zip" "butterandjelly-$VERSION-xbox360")

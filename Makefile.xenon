@@ -39,6 +39,7 @@ $(error $(SDL2X360_DIR) does not hold a patched SDL2x360 checkout)
 endif
 include mk/sdl2x360.mk
 include mk/ffmpeg.mk
+include mk/tls.mk
 
 include mk/sources.mk
 
@@ -50,7 +51,7 @@ APP_SRCS := \
     $(BJ_XENON) \
     $(BJ_THIRD_PARTY)
 
-SRCS := $(SDL2X360_SRCS) $(FFMPEG_SRCS) $(APP_SRCS)
+SRCS := $(SDL2X360_SRCS) $(FFMPEG_SRCS) $(TLS_SRCS) $(APP_SRCS)
 
 # _XENON is defined by the toolchain itself, which is what src/core/platform.h
 # keys the console's name and color off; it is not repeated here.
@@ -59,7 +60,7 @@ SRCS := $(SDL2X360_SRCS) $(FFMPEG_SRCS) $(APP_SRCS)
 # otherwise read as K&R prototypes, the same definition every other OXDK
 # port needs.
 PROJ_INC  := -Isrc -Ithird_party/cJSON -Ithird_party/stb -Ithird_party/minimp3 \
-             $(FFMPEG_USE_FLAGS) \
+             $(FFMPEG_USE_FLAGS) $(TLS_USE_FLAGS) \
              -I$(SDL2X360_DIR)/SDL2x360/include \
              -I$(SDL2X360_DIR)/SDL2x360/src \
              -I$(SDL2X360_DIR)/x360shaders
@@ -75,22 +76,25 @@ CXXFLAGS := -O2 -w -std=gnu++17 -fno-rtti $(PROJ_INC) $(PROJ_DEFS)
 
 include $(OXDK_DIR)/oxdk.mk
 
-# OXDK's pattern rules carry no header dependencies of their own. Without
-# these, changing a header leaves every object that included it stale.
+# OXDK's pattern rules carry no header dependencies. Without these, a
+# changed header leaves objects stale and the link either fails on a stale
+# symbol or, worse, succeeds against one. Objects sit beside their sources,
+# so the dependency files do too.
 CFLAGS   += -MMD -MP
 CXXFLAGS += -MMD -MP
-# OXDK flattens objects into one directory by base name, and -MMD writes the
-# dependency file beside the object rather than beside the source. Looking
-# for them next to the sources found nothing at all, so a header change
-# rebuilt nothing and the link either failed on a stale symbol or, worse,
-# succeeded against one.
--include $(addprefix bin/,$(addsuffix .d,$(basename $(notdir $(SRCS)))))
+
+-include $(patsubst %.o,%.d,$(filter %.o,$(filter-out $(TLS_SRCS:.c=.o),$(OBJS))))
+-include $(wildcard $(TLS_DEP_DIR)/*.d)
 
 # FFmpeg's own translation units need FFmpeg's own flags: see mk/ffmpeg.mk.
 # A target-specific variable rather than a pattern rule, because oxdk360.mk
 # already installs a generic "%.o: %.c" and which of two matching pattern rules
 # wins is not worth relying on.
 $(FFMPEG_SRCS:.c=.o): CFLAGS += $(FFMPEG_BUILD_FLAGS)
+$(CURL_SRCS:.c=.o): CFLAGS += $(CURL_BUILD_FLAGS) $(TLS_DEP_FLAGS)
+$(MBEDTLS_SRCS:.c=.o): CFLAGS += $(MBEDTLS_BUILD_FLAGS) $(TLS_DEP_FLAGS)
+# The shim answers mbedTLS's alt hooks, so it needs the same config.
+src/platform/tls_xdk.o: CXXFLAGS += $(MBEDTLS_CONFIG_FLAGS)
 
 # ---------------------------------------------------------------------------
 # Portability check
@@ -128,7 +132,7 @@ core-check:
 
 # Laid out on the console exactly as they are here, because the code asks for
 # game:\fonts\..., since assets/ is the root that becomes game:\.
-ASSET_FILES := fonts/NotoSans-Regular.ttf fonts/NotoSans-Bold.ttf
+ASSET_FILES := fonts/NotoSans-Regular.ttf fonts/NotoSans-Bold.ttf cacert.pem
 
 # The separator swap is done by make rather than by the shell: a backslash
 # inside a recipe has to survive make, then sh, then the quoting around it,

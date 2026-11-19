@@ -68,6 +68,8 @@ void Settings::load()
                           ? RequestSetup::Manual : RequestSetup::Automatic;
     }
     videoAudioWhenLocked = doc["videoAudioWhenLocked"].asInt(0) != 0;
+    videoModeW = doc["videoModeW"].asInt(0);
+    videoModeH = doc["videoModeH"].asInt(0);
     diagnostics = doc["diagnostics"].asInt(0) != 0;
 
     const int vbr = doc["videoBitrate"].asInt(0);
@@ -90,22 +92,24 @@ void Settings::save() const
 {
     FILE* fp = std::fopen(Platform::NativePath(SettingsPath()).c_str(), "wb");
     if (!fp) return;
+    // What this machine is. How the person likes things played moved to
+    // core/profile.h; the reader above still takes those keys so a file
+    // written before the move is carried over once.
     std::fprintf(fp,
-        "{\n  \"display\": \"%s\",\n  \"playbackHeight\": %d,\n"
+        "{\n  \"display\": \"%s\",\n"
         "  \"windowWidth\": %d,\n  \"windowHeight\": %d,\n"
         "  \"windowX\": %d,\n  \"windowY\": %d,\n"
         "  \"fullscreen\": %d,\n  \"requestSetup\": \"%s\",\n"
-        "  \"videoBitrate\": %d,\n  \"maxFramerate\": %d,\n"
-        "  \"audioFormat\": \"%s\",\n  \"audioBitrate\": %d,\n"
-        "  \"videoAudioWhenLocked\": %d,\n"
+        "  \"audioFormat\": \"%s\",\n"
+        "  \"videoModeW\": %d,\n  \"videoModeH\": %d,\n"
         "  \"diagnostics\": %d\n}\n",
-        DisplayName(display), playbackHeight,
+        DisplayName(display),
         windowWidth, windowHeight, windowX, windowY, fullscreen ? 1 : 0,
         requestSetup == RequestSetup::Manual ? "manual"
             : requestSetup == RequestSetup::Paired ? "paired" : "auto",
-        videoBitrate, maxFramerate,
         audioFormat == AudioFormat::Aac ? "aac"
       : audioFormat == AudioFormat::Mp3 ? "mp3" : "auto",
-        audioBitrate, videoAudioWhenLocked ? 1 : 0, diagnostics ? 1 : 0);
+        videoModeW, videoModeH,
+        diagnostics ? 1 : 0);
     std::fclose(fp);
 }

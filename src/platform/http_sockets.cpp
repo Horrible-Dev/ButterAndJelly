@@ -380,18 +380,6 @@ bool SendAll(socket_t s, const char* data, size_t length, DWORD deadline)
     return true;
 }
 
-// The XDK's CRT is C89 and has no strtoll, and a Content-Length can exceed
-// what a long holds on a 32-bit machine.
-long long ParseInt64(const std::string& text)
-{
-    long long value = 0;
-    for (char c : text) {
-        if (c < '0' || c > '9') break;
-        value = value * 10 + (c - '0');
-    }
-    return value;
-}
-
 std::string Lowercased(const std::string& in)
 {
     std::string out = in;
@@ -559,7 +547,7 @@ HttpResponse Perform(const char* method, const std::string& url,
             value.erase(value.begin());
         }
 
-        if      (name == "content-length")    contentLength = ParseInt64(value);
+        if      (name == "content-length")    contentLength = bj::ParseDigits(value);
         else if (name == "transfer-encoding") chunked = Lowercased(value).find("chunked") != std::string::npos;
         else if (name == "location")          location = value;
         else if (name == "set-cookie" && response.setCookie.empty()) {
@@ -572,7 +560,7 @@ HttpResponse Perform(const char* method, const std::string& url,
             // "bytes 1234-5678/9012". Only the first number matters here.
             const size_t space = value.find(' ');
             if (space != std::string::npos) {
-                rangeStart = ParseInt64(value.substr(space + 1));
+                rangeStart = bj::ParseDigits(value.substr(space + 1));
             }
         }
     }

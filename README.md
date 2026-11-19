@@ -101,7 +101,7 @@ a `server.txt` next to the app or in its `data` folder:
 http://192.168.1.10:8096
 ```
 
-HTTPS works on macOS, Android and the Wii U. Both Xboxes are `http://` only.
+HTTPS works everywhere but the original Xbox, which is `http://` only.
 
 Jellyfin 10.8 through 12.x.
 

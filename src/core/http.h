@@ -81,11 +81,18 @@ bool GetToFile(const std::string& url,
                const std::string& path,
                const HttpHeaders& headers = {});
 
+// Asked regularly while a transfer is open, including while it is stalled
+// with nothing arriving. Answering false cuts it short. The sink can only
+// refuse bytes it has been handed, so a server that accepts the connection
+// and then sends nothing is only escapable through this.
+using HttpAliveFn = std::function<bool()>;
+
 // Streams a response through the sink without buffering the whole body.
 HttpResponse GetStreaming(const std::string& url,
                           const HttpSink& sink,
                           const HttpHeaders& headers = {},
-                          const HttpLengthFn& onLength = nullptr);
+                          const HttpLengthFn& onLength = nullptr,
+                          const HttpAliveFn& keepGoing = nullptr);
 
 // Percent-encodes a value for use in a query string.
 std::string UrlEncode(const std::string& in);

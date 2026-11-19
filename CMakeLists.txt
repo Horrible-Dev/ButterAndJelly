@@ -44,7 +44,7 @@ if(ANDROID)
     # Before either library is added, because both compile against these
     # structures and the setting changes their layout. See the header.
     add_compile_definitions(
-        MBEDTLS_USER_CONFIG_FILE="${CMAKE_SOURCE_DIR}/third_party/mbedtls-threading.h")
+        MBEDTLS_USER_CONFIG_FILE="${CMAKE_SOURCE_DIR}/third_party/bj-mbedtls-config.h")
     add_subdirectory(third_party/mbedtls EXCLUDE_FROM_ALL)
 
     # curl finds mbedTLS through these rather than a system pkg-config.

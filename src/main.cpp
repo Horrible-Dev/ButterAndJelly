@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "core/log.h"
+#include "core/features.h"
 #include "core/platform.h"
 #include "core/settings.h"
 #include "ui/app.h"
@@ -102,6 +103,35 @@ extern "C" int main(int argc, char** argv)
 
     int windowW = kLogicalWidth;
     int windowH = kLogicalHeight;
+
+#if defined(_XBOX) && !defined(_XENON)
+    // The dashboard writes the video mode to the EEPROM and SDL reports it
+    // as the desktop mode. Asking for a fixed size instead draws a frame the
+    // size of the request into whatever signal the setting actually is.
+    {
+        // The tallest mode the dashboard allows that this machine will
+        // actually run, which is the same list Settings offers.
+        const int count = SDL_GetNumDisplayModes(0);
+        int bestW = 0, bestH = 0;
+        bool chosen = false;
+        for (int i = 0; i < count; ++i) {
+            SDL_DisplayMode mode;
+            if (SDL_GetDisplayMode(0, i, &mode) != 0) continue;
+            if (mode.w <= 0 || mode.h <= 0) continue;
+            if (BJ_VIDEO_MODE_MAX_H && mode.h > BJ_VIDEO_MODE_MAX_H) continue;
+            if (mode.h > bestH) { bestW = mode.w; bestH = mode.h; }
+            if (mode.w == settings.videoModeW &&
+                mode.h == settings.videoModeH) {
+                windowW = mode.w;
+                windowH = mode.h;
+                chosen  = true;
+            }
+        }
+        if (!chosen && bestH > 0) { windowW = bestW; windowH = bestH; }
+        LOGF("[boot] video mode %dx%d, %s", windowW, windowH,
+             chosen ? "chosen in settings" : "the dashboard's best");
+    }
+#endif
 #if !defined(__WIIU__) && !defined(_XBOX)
     if (settings.windowWidth > 0 && settings.windowHeight > 0) {
         windowW = settings.windowWidth;

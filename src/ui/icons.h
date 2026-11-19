@@ -15,6 +15,7 @@ inline constexpr const char* Pause     = "\xee\x80\xb4";  // pause U+E034
 inline constexpr const char* Previous  = "\xee\x81\x85";  // skip_previous U+E045
 inline constexpr const char* Next      = "\xee\x81\x84";  // skip_next U+E044
 inline constexpr const char* Shuffle   = "\xee\x81\x83";  // shuffle U+E043
+inline constexpr const char* Stop      = "\xee\x81\x87";  // stop U+E047
 inline constexpr const char* Repeat    = "\xee\x81\x80";  // repeat U+E040
 inline constexpr const char* Star      = "\xee\xa0\xb8";  // star U+E838
 inline constexpr const char* Check     = "\xee\xa1\xb6";  // done U+E876

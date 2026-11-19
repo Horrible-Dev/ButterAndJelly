@@ -1,11 +1,9 @@
 #!/usr/bin/env bash
 # Builds the console target and fails loudly.
 #
-# Written after deploying a stale binary twice while reporting success. Two
-# things went wrong: elf2rpl reports failures as "ERROR:" in capitals, which a
-# grep for lowercase "error" misses, and ${PIPESTATUS[0]} does not work in zsh
-# so the exit code being checked was an empty string. Neither the compiler nor
-# ninja is asked for an opinion here; the exit code decides.
+# Two traps behind that. elf2rpl reports failures as "ERROR:" in capitals, so
+# a grep for lowercase "error" misses them, and ${PIPESTATUS[0]} is empty in
+# zsh. The exit code decides, not the compiler's or ninja's output.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."

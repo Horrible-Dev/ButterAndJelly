@@ -109,6 +109,12 @@ void WriteAll(const std::vector<Profile>& profiles)
                      JsonEscape(profile.region).c_str());
         std::fprintf(fp, "      \"tmdbKey\": \"%s\",\n",
                      JsonEscape(profile.tmdbKey).c_str());
+        std::fprintf(fp, "      \"playbackHeight\": %d,\n", profile.playbackHeight);
+        std::fprintf(fp, "      \"videoBitrate\": %d,\n", profile.videoBitrate);
+        std::fprintf(fp, "      \"maxFramerate\": %d,\n", profile.maxFramerate);
+        std::fprintf(fp, "      \"audioBitrate\": %d,\n", profile.audioBitrate);
+        std::fprintf(fp, "      \"videoAudioWhenLocked\": %d,\n",
+                     profile.videoAudioWhenLocked ? 1 : 0);
 
         std::fprintf(fp, "      \"services\": [\n");
         for (size_t i = 0; i < profile.services.size(); ++i) {
@@ -150,6 +156,16 @@ void ReadOnce()
                 profile.tint    = entry["tint"].asInt(0);
                 profile.region  = entry.str("region");
                 profile.tmdbKey = entry.str("tmdbKey");
+                // A profile written before these moved here has none of
+                // them, and the defaults are what it was already using.
+                profile.playbackSet = entry["playbackHeight"].asInt(-1) >= 0;
+                profile.playbackHeight =
+                    entry["playbackHeight"].asInt(BJ_DEFAULT_PLAYBACK_HEIGHT);
+                profile.videoBitrate = entry["videoBitrate"].asInt(0);
+                profile.maxFramerate = entry["maxFramerate"].asInt(0);
+                profile.audioBitrate = entry["audioBitrate"].asInt(192);
+                profile.videoAudioWhenLocked =
+                    entry["videoAudioWhenLocked"].asInt(0) != 0;
 
                 for (const JsonValue& node : entry["services"].items()) {
                     WatchService service;
