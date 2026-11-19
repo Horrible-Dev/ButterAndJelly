@@ -12,6 +12,7 @@
 
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
@@ -130,6 +131,24 @@ const char* AudioFormatLabel(Settings::AudioFormat format)
     }
     return BJ_AUDIO_AAC ? "automatic, AAC where the source has it"
                         : "automatic, MP3";
+}
+
+// The playback page in one line, for the row that opens it. The labels
+// above are written to stand alone, and three of them do not fit.
+std::string PlaybackSummary(const Profile& profile, Settings::AudioFormat audio)
+{
+    std::string out = profile.videoBitrate <= 0
+                    ? std::string("automatic bitrate")
+                    : VideoBitrateLabel(profile.videoBitrate);
+    out += ", ";
+    out += profile.maxFramerate <= 0 ? std::string("source frame rate")
+                                     : FramerateLabel(profile.maxFramerate);
+    out += ", ";
+    out += (audio == Settings::AudioFormat::Aac) ? "AAC"
+         : (audio == Settings::AudioFormat::Mp3) ? "MP3"
+                                                 : "automatic audio";
+    out += " at " + bj::ToString(profile.audioBitrate) + " kbit/s";
+    return out;
 }
 
 // Status numbering is the API's own.
@@ -4674,6 +4693,7 @@ void App::showSettings(Screen from)
     if (textEntryOpen()) cancelTextEntry();
     settingsFrom_     = from;
     screen_           = Screen::Settings;
+    settingsPage_     = SettingsPage::Main;
     settingsRow_      = 0;
     settingsScrollPx_ = 0.0f;
     focusAdrift_      = false;
@@ -5543,6 +5563,7 @@ void App::handleSettingsAction(Action action)
             return;
         case Action::Left:
         case Action::Back:
+            if (closeSettingsPage()) return;
             if (settingsFrom_ == Screen::Servers) { showServers(); return; }
             sidebarFocused_ = true;
             return;
@@ -5555,6 +5576,14 @@ void App::handleSettingsAction(Action action)
     switch (rows[(size_t)settingsRow_].action) {
         case SettingAction::Profile:
             showProfile(Screen::Settings);
+            break;
+
+        case SettingAction::RequestSetup:
+            openSettingsPage(SettingsPage::Requests);
+            break;
+
+        case SettingAction::PlaybackMore:
+            openSettingsPage(SettingsPage::Playback);
             break;
 
         case SettingAction::JellyfinServer:
@@ -5622,8 +5651,7 @@ void App::handleSettingsAction(Action action)
             searchTerm_ = seerrFormPassword_;
             break;
 
-        case SettingAction::RequestTest:  testRequestServer(false); break;
-        case SettingAction::RequestSave:  testRequestServer(true);  break;
+        case SettingAction::RequestSave:  saveRequestServer(); break;
 
 #if BJ_VIDEO_MODES
         case SettingAction::VideoMode: {
@@ -5757,6 +5785,10 @@ void App::handleSettingsAction(Action action)
             break;
 #if !BJ_HAS_SECOND_SCREEN
         case SettingAction::Display:
+            break;
+#endif
+#if !BJ_VIDEO_MODES
+        case SettingAction::VideoMode:
             break;
 #endif
     }
@@ -5998,7 +6030,7 @@ void App::applyStreamPrefs()
     client_.setStreamPrefs(prefs);
 }
 
-void App::testRequestServer(bool keep)
+void App::saveRequestServer()
 {
     if (seerrFormAddress_.empty()) { toast("Set an address first"); return; }
 
@@ -6014,8 +6046,8 @@ void App::testRequestServer(bool keep)
         return;
     }
 
-    toast(keep ? "Signing in" : "Testing");
-    pool_.submit([this, address, user, pass, keep, paired] {
+    toast("Signing in");
+    pool_.submit([this, address, user, pass, paired] {
         // A copy, so a test that fails leaves the live one alone.
         SeerrClient probe;
         probe.setServer(address);
@@ -6026,19 +6058,13 @@ void App::testRequestServer(bool keep)
             ok = probe.signInWithJellyfin(client_, error);
         } else if (user.empty() && pass.empty()) {
             ok = probe.reachable(error);
-            if (ok && !keep) error = "reached, but no account given";
+            if (ok) { ok = false; error = "Reached it. Now a user name and password"; }
         } else {
             ok = probe.signInWithPassword(user, pass, error, false);
         }
 
         if (!ok) {
             pool_.post([this, error] { toast(error); });
-            return;
-        }
-        if (!keep) {
-            pool_.post([this, error] {
-                toast(error.empty() ? "That works" : error);
-            });
             return;
         }
 
@@ -6835,6 +6861,51 @@ void App::updateScroll()
 
 // ------------------------------------------------------------------ frame
 
+#if defined(__APPLE__) || (defined(__linux__) && !defined(__ANDROID__))
+// BJ_REPLAY="@settings Down Return F2 wait Escape quit" walks the desktop
+// build through a screen and screenshots it, for checking a layout without
+// a pad or a person. Key names are SDL's; "wait" holds for a second, "quit"
+// ends, and "@settings" or "@servers" jumps straight to that screen.
+void App::replayKeys()
+{
+    static const char* script = std::getenv("BJ_REPLAY");
+    static size_t at = 0;
+    static Uint32 nextMs = 0;
+    if (!script) return;
+
+    const Uint32 now = SDL_GetTicks();
+    if (nextMs == 0) nextMs = now + 2000;   // let the first screen settle
+    if (now < nextMs) return;
+
+    while (script[at] == ' ') ++at;
+    if (!script[at]) { script = nullptr; return; }
+    size_t end = at;
+    while (script[end] && script[end] != ' ') ++end;
+    const std::string word(script + at, end - at);
+    at = end;
+
+    nextMs = now + (word == "wait" ? 1000 : 250);
+    if (word == "wait") return;
+    if (word == "quit") { running_ = false; return; }
+    // Straight to a screen, since where the focus starts depends on how
+    // the server answered.
+    if (word == "@settings") { showSettings(screen_); return; }
+    if (word == "@servers")  { showServers(); return; }
+
+    SDL_Event key;
+    std::memset(&key, 0, sizeof(key));
+    key.type = SDL_KEYDOWN;
+    key.key.keysym.sym = SDL_GetKeyFromName(word.c_str());
+    if (key.key.keysym.sym == SDLK_UNKNOWN) {
+        LOGF("[replay] no key called %s", word.c_str());
+        return;
+    }
+    SDL_PushEvent(&key);
+    key.type = SDL_KEYUP;
+    SDL_PushEvent(&key);
+}
+#endif
+
 bool App::frame()
 {
     ++frameCount_;
@@ -6860,6 +6931,10 @@ bool App::frame()
         if (watching) SDL_DisableScreenSaver();
         else          SDL_EnableScreenSaver();
     }
+
+#if defined(__APPLE__) || (defined(__linux__) && !defined(__ANDROID__))
+    replayKeys();
+#endif
 
     SDL_Event event;
     while (SDL_PollEvent(&event)) {
@@ -7629,6 +7704,10 @@ void App::drawChrome()
             break;
         case Screen::Settings:
             if (touch) break;
+            if (settingsPage_ != SettingsPage::Main) {
+                hints = "$A  Select      $B  Back";
+                break;
+            }
             if (settingsFrom_ == Screen::Servers) {
                 hints = "$A  Select      $B  Servers";
                 break;
@@ -9357,17 +9436,93 @@ std::vector<App::SettingsEntry> App::settingsRows() const
         rows.push_back({ SettingAction::Heading, title, "", "", false, -1 });
     };
 
+    // The app's settings, not the server's, so it opens signed out too.
+    const bool signedIn = client_.signedIn();
+    const Profile& profile = Profiles::Current();
+
+    if (settingsPage_ == SettingsPage::Requests) {
+        const Settings::RequestSetup setup = settings_.requestSetup;
+        const bool automatic = (setup == Settings::RequestSetup::Automatic);
+        const bool paired    = (setup == Settings::RequestSetup::Paired);
+        const bool manual    = (setup == Settings::RequestSetup::Manual);
+
+        heading("HOW IT CONNECTS");
+        rows.push_back({ SettingAction::RequestAlongside, "Automatic",
+                         automatic ? requestServerSummary()
+                                   : "found beside Jellyfin, same account",
+                         "", false, automatic ? 1 : 0 });
+        rows.push_back({ SettingAction::RequestPaired, "Same account, my address",
+                         paired ? requestServerSummary()
+                                : "Seerr behind another name, signed in "
+                                  "with the Jellyfin account",
+                         "", false, paired ? 1 : 0 });
+        rows.push_back({ SettingAction::RequestElsewhere, "Its own account",
+                         manual ? requestServerSummary()
+                                : "another machine, or a Seerr login of its own",
+                         "", false, manual ? 1 : 0 });
+
+        if (paired || manual) {
+            heading("DETAILS");
+            rows.push_back({ SettingAction::RequestAddress, "Address",
+                             seerrFormAddress_.empty() ? "not set" : seerrFormAddress_,
+                             "Change", false, -1 });
+        }
+        if (manual) {
+            rows.push_back({ SettingAction::RequestUser, "User name",
+                             seerrFormUser_.empty() ? "not set" : seerrFormUser_,
+                             "Change", false, -1 });
+            rows.push_back({ SettingAction::RequestPassword, "Password",
+                             seerrFormPassword_.empty()
+                                 ? "not set" : std::string(seerrFormPassword_.size(), '*'),
+                             "Change", false, -1 });
+        }
+        if (paired || manual) {
+            // Checked before it is kept, so one row does both.
+            rows.push_back({ SettingAction::RequestSave, "Sign in",
+                             seerr_.signedIn() ? "signed in as " + seerr_.userName()
+                                               : "checks it works, then keeps it",
+                             "Sign in", false, -1 });
+        }
+        return rows;
+    }
+
+    if (settingsPage_ == SettingsPage::Playback) {
+        heading("VIDEO");
+        rows.push_back({ SettingAction::VideoBitrate, "Bitrate",
+                         VideoBitrateLabel(profile.videoBitrate),
+                         "Change", false, -1 });
+        rows.push_back({ SettingAction::Framerate, "Frame rate",
+                         FramerateLabel(profile.maxFramerate),
+                         "Change", false, -1 });
+
+        heading("AUDIO");
+        rows.push_back({ SettingAction::AudioFormat, "Format",
+                         AudioFormatLabel(settings_.audioFormat),
+                         BJ_AUDIO_AAC ? "Change" : "", false, -1 });
+        rows.push_back({ SettingAction::AudioBitrate, "Bitrate",
+                         bj::ToString(profile.audioBitrate) + " kbit/s",
+                         "Change", false, -1 });
+#if BJ_HANDHELD
+        SettingsEntry locked = { SettingAction::VideoAudioWhenLocked,
+                                 "Keep playing when locked",
+                                 profile.videoAudioWhenLocked
+                                     ? "a film carries on with the screen off"
+                                     : "locking the screen stops a film",
+                                 "", false,
+                                 profile.videoAudioWhenLocked ? 1 : 0 };
+        locked.toggle = true;
+        rows.push_back(locked);
+#endif
+        return rows;
+    }
+
     std::string serverName = client_.serverUrl();
     if (serverName.rfind("http://", 0) == 0) serverName = serverName.substr(7);
 
-    // The app's settings, not the server's, so it opens signed out too.
-    const bool signedIn = client_.signedIn();
-
     heading("YOU");
     rows.push_back({ SettingAction::Profile, "Profile",
-                     Profiles::Current().name.empty()
-                         ? std::string("region, services, servers")
-                         : Profiles::Current().name,
+                     profile.name.empty() ? std::string("region, services, servers")
+                                          : profile.name,
                      "Open", false, -1 });
 
     heading("JELLYFIN");
@@ -9380,66 +9535,28 @@ std::vector<App::SettingsEntry> App::settingsRows() const
                                                     : client_.userName(),
                          (confirmSignOut_ && Platform::NowMs() < confirmUntilMs_)
                              ? "Press A again" : "Sign out", false, -1 });
+
+        // One row for what used to be eight: the mode and its fields only
+        // matter to whoever is changing them.
+        const char* mode =
+            (settings_.requestSetup == Settings::RequestSetup::Automatic) ? "Automatic"
+          : (settings_.requestSetup == Settings::RequestSetup::Paired)    ? "Same account"
+                                                                          : "Own account";
+        rows.push_back({ SettingAction::RequestSetup, "Request server",
+                         std::string(mode) + ": " + requestServerSummary(),
+                         "Set up", false, -1 });
     }
 
-    if (signedIn) {
-        heading("SEERR");
-        const Settings::RequestSetup setup = settings_.requestSetup;
-        const bool automatic = (setup == Settings::RequestSetup::Automatic);
-        const bool paired    = (setup == Settings::RequestSetup::Paired);
-        const bool manual    = (setup == Settings::RequestSetup::Manual);
-
-        rows.push_back({ SettingAction::RequestAlongside, "Automatic",
-                         automatic ? requestServerSummary()
-                                   : "found beside Jellyfin, same account",
-                         "", false, automatic ? 1 : 0 });
-        rows.push_back({ SettingAction::RequestPaired, "Same account, my address",
-                         paired ? requestServerSummary()
-                                : "one Seerr behind another name, signed in "
-                                  "with the Jellyfin account",
-                         "", false, paired ? 1 : 0 });
-        rows.push_back({ SettingAction::RequestElsewhere, "Its own account",
-                         manual ? requestServerSummary()
-                                : "another machine, or a Seerr login of its own",
-                         "", false, manual ? 1 : 0 });
-
-        if (paired || manual) {
-            rows.push_back({ SettingAction::RequestAddress, "Address",
-                             seerrFormAddress_.empty() ? "not set" : seerrFormAddress_,
-                             "Change", true, -1 });
-        }
-        if (manual) {
-            rows.push_back({ SettingAction::RequestUser, "User name",
-                             seerrFormUser_.empty() ? "not set" : seerrFormUser_,
-                             "Change", true, -1 });
-            rows.push_back({ SettingAction::RequestPassword, "Password",
-                             seerrFormPassword_.empty()
-                                 ? "not set" : std::string(seerrFormPassword_.size(), '*'),
-                             "Change", true, -1 });
-        }
-        if (paired || manual) {
-            rows.push_back({ SettingAction::RequestTest, "Check it works",
-                             seerr_.signedIn() ? "signed in as " + seerr_.userName()
-                                               : "nothing signed in yet",
-                             "Test", true, -1 });
-            rows.push_back({ SettingAction::RequestSave, "Keep it",
-                             "signs in and remembers", "Save", true, -1 });
-        }
-    }   // Seerr and the account both need one
-
-    heading("VIDEO");
-    int height = Profiles::Current().playbackHeight;
+    heading("PLAYBACK");
+    int height = profile.playbackHeight;
     if (kPlaybackMaxHeight > 0 && (height <= 0 || height > kPlaybackMaxHeight)) {
         height = kPlaybackMaxHeight;
     }
     rows.push_back({ SettingAction::Playback, "Quality",
                      QualityLabel(height), "Change", false, -1 });
-    rows.push_back({ SettingAction::VideoBitrate, "Bitrate",
-                     VideoBitrateLabel(Profiles::Current().videoBitrate),
-                     "Change", false, -1 });
-    rows.push_back({ SettingAction::Framerate, "Frame rate",
-                     FramerateLabel(Profiles::Current().maxFramerate),
-                     "Change", false, -1 });
+    rows.push_back({ SettingAction::PlaybackMore, "Bitrate, frame rate and audio",
+                     PlaybackSummary(profile, settings_.audioFormat),
+                     "Open", false, -1 });
 #if BJ_VIDEO_MODES
     rows.push_back({ SettingAction::VideoMode, "Video mode",
                      videoModeLabel(), "Change", false, -1 });
@@ -9449,41 +9566,58 @@ std::vector<App::SettingsEntry> App::settingsRows() const
                      DisplayLabel(settings_.display), "Change", false, -1 });
 #endif
 
-    heading("AUDIO");
-    rows.push_back({ SettingAction::AudioFormat, "Format",
-                     AudioFormatLabel(settings_.audioFormat),
-                     BJ_AUDIO_AAC ? "Change" : "", false, -1 });
-    rows.push_back({ SettingAction::AudioBitrate, "Bitrate",
-                     bj::ToString(Profiles::Current().audioBitrate) + " kbit/s",
-                     "Change", false, -1 });
-
-#if BJ_HANDHELD
-    rows.push_back({ SettingAction::VideoAudioWhenLocked,
-                     "Keep playing when locked",
-                     Profiles::Current().videoAudioWhenLocked
-                         ? "on: a film carries on with the screen off"
-                         : "off: locking the screen stops a film",
-                     "", false, Profiles::Current().videoAudioWhenLocked ? 1 : 0 });
-#endif
-
     heading("DIAGNOSTICS");
-    rows.push_back({ SettingAction::Diagnostics, "Debug log",
-                     settings_.diagnostics
-                         ? "on: writing everything it can to log.txt"
-                         : "off",
-                     "", false, settings_.diagnostics ? 1 : 0 });
+    SettingsEntry log = { SettingAction::Diagnostics, "Debug log",
+                          settings_.diagnostics ? "writing to log.txt" : "off",
+                          "", false, settings_.diagnostics ? 1 : 0 };
+    log.toggle = true;
+    rows.push_back(log);
     rows.push_back({ SettingAction::DiagnosticsNote, "",
-                     "Records every request, every playback decision and how "
-                     "long each frame takes, into log.txt on this device. "
-                     "Server addresses and the titles being played end up in "
-                     "there; passwords and tokens do not. Nothing is sent "
-                     "anywhere. Leave it off unless you are chasing a "
-                     "problem, or someone asked you for a log.", "", true, -1 });
+                     "Records requests, playback decisions and frame timings "
+                     "in log.txt on this device. Passwords and tokens are left "
+                     "out, and nothing is sent anywhere.", "", true, -1 });
 
     heading("ABOUT");
     rows.push_back({ SettingAction::About, std::string(kAppTitle),
                      "Version " + std::string(kAppVersion), "Credits", false, -1 });
     return rows;
+}
+
+void App::openSettingsPage(SettingsPage page)
+{
+    if (settingsPage_ == SettingsPage::Main) {
+        settingsMainRow_      = settingsRow_;
+        settingsMainScrollPx_ = settingsScrollPx_;
+    }
+    settingsPage_     = page;
+    settingsRow_      = 0;
+    settingsScrollPx_ = 0.0f;
+    focusAdrift_      = false;
+    // Lands on the first row that does something, not the heading above it.
+    const std::vector<SettingsEntry> rows = settingsRows();
+    if (!rows.empty() && rows[0].action == SettingAction::Heading) {
+        settingsRow_ = nextSettingsRow(rows, 0, 1);
+    }
+}
+
+bool App::closeSettingsPage()
+{
+    if (settingsPage_ == SettingsPage::Main) return false;
+    settingsPage_     = SettingsPage::Main;
+    settingsRow_      = settingsMainRow_;
+    settingsScrollPx_ = settingsMainScrollPx_;
+    focusAdrift_      = false;
+    return true;
+}
+
+const char* App::settingsPageTitle() const
+{
+    switch (settingsPage_) {
+        case SettingsPage::Requests: return "Request server";
+        case SettingsPage::Playback: return "Playback";
+        case SettingsPage::Main:     break;
+    }
+    return "Settings";
 }
 
 int App::nextSettingsRow(const std::vector<SettingsEntry>& rows,
@@ -9515,16 +9649,19 @@ void App::drawSettings()
     const int width = logicalW_ - left - 48;
     int y = kTopBarHeight + 28;
 
-    render_.drawText("Settings", left, y, FontSize::Title, Palette::Text);
+    const bool onPage = (settingsPage_ != SettingsPage::Main);
+    render_.drawText(settingsPageTitle(), left, y, FontSize::Title, Palette::Text);
 
-    if (!withSidebar) {
+    // A pad has B. A finger or a mouse needs something to press.
+    if (onPage || !withSidebar) {
         const int backW = 132;
         const SDL_Rect back = { left + width - backW, y - 4, backW, 46 };
         noteZone(back, Action::Back);
         render_.fillRoundedRect(back, 10, isPressed(back) ? Palette::PanelHi
                                                           : Palette::Panel);
-        render_.drawText("Servers", back.x + back.w / 2, back.y + 12,
-                         FontSize::Body, Palette::TextDim, Align::Center);
+        render_.drawText(onPage ? "Back" : "Servers", back.x + back.w / 2,
+                         back.y + 12, FontSize::Body, Palette::TextDim,
+                         Align::Center);
     }
     y += 62;
 
@@ -9602,7 +9739,26 @@ void App::drawSettings()
             render_.drawTextClipped(rows[i].value, textX, y + 26, box.w - 220,
                                     FontSize::Small, Palette::TextDim);
         }
-        if (rows[i].radio >= 0) {
+        if (rows[i].toggle) {
+            // A switch: the knob sits where the setting is.
+            const int tw = 48, th = 26;
+            const int tx = box.x + box.w - 24 - tw;
+            const int ty = y + (74 - th) / 2;
+            const bool on = (rows[i].radio == 1);
+            // Off is a ring, the same way an unchosen radio is.
+            render_.fillRoundedRect({ tx, ty, tw, th }, th / 2,
+                                    on ? Palette::Accent
+                                       : focused ? Palette::Accent : Palette::TextDim);
+            if (!on) {
+                render_.fillRoundedRect({ tx + 3, ty + 3, tw - 6, th - 6 },
+                                        (th - 6) / 2,
+                                        focused ? Palette::PanelHi : Palette::Panel);
+            }
+            const int knob = th - 10;
+            const int kx = on ? tx + tw - 5 - knob : tx + 5;
+            render_.fillRoundedRect({ kx, ty + 5, knob, knob }, knob / 2,
+                                    on ? Palette::Text : Palette::TextDim);
+        } else if (rows[i].radio >= 0) {
             const int size = 24;
             const int rx = box.x + box.w - 24 - size;
             const int ry = y + (74 - size) / 2;

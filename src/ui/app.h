@@ -175,6 +175,9 @@ public:
     bool frame();
 
 private:
+#if defined(__APPLE__) || (defined(__linux__) && !defined(__ANDROID__))
+    void replayKeys();
+#endif
     // ---- pointer ----
     // Touch arrives as mouse events. A press that moves far enough becomes
     // a scroll instead of a tap.
@@ -349,15 +352,15 @@ private:
     // chevron is.
     void drawCross(const SDL_Rect& box, Color c);
     std::string activeServerName() const;
-    // Setting up the request server: address, then the same Quick Connect
-    // the Jellyfin side uses, so there is no key to type.
+    // Who the request server is signed in as, and where, in one line.
     std::string requestServerSummary() const;
-    // Tries Seerr beside the library, as the same account. Silent.
-    // Test leaves the live client alone; Save takes the form on.
-    void testRequestServer(bool keep);
+    // Checks the address and account on a copy, so a failure leaves the
+    // live client alone, and keeps them only if they work.
+    void saveRequestServer();
     // Pushes the playback choices down to the client that builds
     // the stream URL.
     void applyStreamPrefs();
+    // Tries Seerr beside the library, as the same account. Silent.
     void tryRequestServerBesideJellyfin();
     void beginRequestServer();
     void commitRequestServer();
@@ -468,17 +471,22 @@ private:
     // The sidebar as a drawer, drawn after the page because it covers it.
     void drawDrawer();
     void drawSettings();
-    // Built each frame: choosing manual Seerr opens more rows under it.
+    // Built each frame. The first page is short; anything that only matters
+    // once a choice is made lives on a page of its own behind one row.
     enum class SettingAction {
         Heading,                 // a divider, not something to land on
         Profile,                 // who is watching: region, services, key
         JellyfinServer, JellyfinAccount,
+        RequestSetup,            // opens the request server page
         RequestAlongside, RequestPaired, RequestElsewhere,
-        RequestAddress, RequestUser, RequestPassword, RequestTest, RequestSave,
-        Display, VideoMode, Playback, VideoBitrate, Framerate,
+        RequestAddress, RequestUser, RequestPassword, RequestSave,
+        Display, VideoMode, Playback,
+        PlaybackMore,            // opens the playback page
+        VideoBitrate, Framerate,
         AudioFormat, AudioBitrate, VideoAudioWhenLocked,
         Diagnostics, DiagnosticsNote, About,
     };
+    enum class SettingsPage { Main, Requests, Playback };
     struct SettingsEntry {
         SettingAction action;
         std::string   label;
@@ -487,8 +495,14 @@ private:
         bool          indented = false;
         // -1 when the row is not one of a choice.
         int           radio = -1;
+        // An on and off row, drawn as a switch rather than a radio.
+        bool          toggle = false;
     };
     std::vector<SettingsEntry> settingsRows() const;
+    void openSettingsPage(SettingsPage page);
+    // False on the first page, where there is nothing to go back to.
+    bool closeSettingsPage();
+    const char* settingsPageTitle() const;
     // Headings are drawn but not landed on, so moving steps over them.
     int  nextSettingsRow(const std::vector<SettingsEntry>& rows,
                          int from, int step) const;
@@ -838,6 +852,10 @@ private:
     // Settings
     Settings settings_;
     int      settingsRow_ = 0;
+    SettingsPage settingsPage_ = SettingsPage::Main;
+    // Where the first page was, so coming back lands on the row that left.
+    int      settingsMainRow_ = 0;
+    float    settingsMainScrollPx_ = 0.0f;
     // A drag has moved the list away from the focus, which stays put until
     // something is pressed.
     bool     focusAdrift_ = false;
