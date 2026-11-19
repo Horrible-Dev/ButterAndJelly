@@ -118,6 +118,22 @@ void WriteAll(const std::vector<Profile>& profiles)
         std::fprintf(fp, "      \"audioBitrate\": %d,\n", profile.audioBitrate);
         std::fprintf(fp, "      \"videoAudioWhenLocked\": %d,\n",
                      profile.videoAudioWhenLocked ? 1 : 0);
+        std::fprintf(fp, "      \"autoplayNext\": %d,\n",
+                     profile.autoplayNext ? 1 : 0);
+
+        std::fprintf(fp, "      \"seriesTracks\": [\n");
+        for (size_t i = 0; i < profile.seriesTracks.size(); ++i) {
+            const TrackChoice& c = profile.seriesTracks[i];
+            std::fprintf(fp,
+                         "        { \"series\": \"%s\", \"audio\": \"%s\", "
+                         "\"subtitle\": \"%s\", \"forced\": %d, \"off\": %d }%s\n",
+                         JsonEscape(c.seriesId).c_str(),
+                         JsonEscape(c.audioLanguage).c_str(),
+                         JsonEscape(c.subtitleLanguage).c_str(),
+                         c.subtitleForced ? 1 : 0, c.subtitlesOff ? 1 : 0,
+                         (i + 1 < profile.seriesTracks.size()) ? "," : "");
+        }
+        std::fprintf(fp, "      ],\n");
 
         std::fprintf(fp, "      \"services\": [\n");
         for (size_t i = 0; i < profile.services.size(); ++i) {
@@ -169,6 +185,19 @@ void ReadOnce()
                 profile.audioBitrate = entry["audioBitrate"].asInt(192);
                 profile.videoAudioWhenLocked =
                     entry["videoAudioWhenLocked"].asInt(0) != 0;
+                profile.autoplayNext = entry["autoplayNext"].asInt(1) != 0;
+                for (const JsonValue& node : entry["seriesTracks"].items()) {
+                    TrackChoice choice;
+                    choice.seriesId         = node.str("series");
+                    choice.audioLanguage    = node.str("audio");
+                    choice.subtitleLanguage = node.str("subtitle");
+                    choice.subtitleForced   = node["forced"].asInt(0) != 0;
+                    choice.subtitlesOff     = node["off"].asInt(0) != 0;
+                    if (!choice.seriesId.empty() &&
+                        profile.seriesTracks.size() < Profile::kMaxSeriesTracks) {
+                        profile.seriesTracks.push_back(choice);
+                    }
+                }
 
                 for (const JsonValue& node : entry["services"].items()) {
                     WatchService service;

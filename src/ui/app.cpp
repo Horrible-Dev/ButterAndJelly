@@ -572,6 +572,21 @@ void ApplyPlaybackEdit(Profile& profile, void* context)
     if (edit->flag)   profile.*(edit->flag)   = (edit->value != 0);
 }
 
+// One series' tracks to the front of the list, replacing what it had.
+void ApplyTrackChoice(Profile& profile, void* context)
+{
+    const TrackChoice& choice = *(const TrackChoice*)context;
+    std::vector<TrackChoice>& list = profile.seriesTracks;
+    for (size_t i = 0; i < list.size(); ++i) {
+        if (list[i].seriesId == choice.seriesId) {
+            list.erase(list.begin() + (long)i);
+            break;
+        }
+    }
+    list.insert(list.begin(), choice);
+    if (list.size() > Profile::kMaxSeriesTracks) list.resize(Profile::kMaxSeriesTracks);
+}
+
 struct ProfileEdit {
     const std::string*  name;
     const std::string*  region;
@@ -3718,6 +3733,18 @@ void App::startPlayback(const JfItem& item, bool fromStart)
     playerMenuOpen_ = false;
     playerMenuTab_  = 0;
     playerMenuRow_  = 0;
+    upNextShown_    = false;
+    if (lastInputMs_ == 0) lastInputMs_ = Platform::NowMs();
+
+    // A new episode of a series starts on the tracks chosen for it before.
+    // A restart of the same one keeps the indices it already has.
+    pendingTracksSet_ = false;
+    if (!sameItem && !item.seriesId.empty()) {
+        if (const TrackChoice* choice = Profiles::Current().tracksFor(item.seriesId)) {
+            pendingTracks_    = *choice;
+            pendingTracksSet_ = true;
+        }
+    }
 
     playingItem_ = item;
     player_.reset(new Player());
@@ -3767,6 +3794,9 @@ void App::startPlayback(const JfItem& item, bool fromStart)
     }
     if (playSourceIndex_ > 0 && playSourceIndex_ < (int)playPlan_.sources.size()) {
         request.mediaSourceId = playPlan_.sources[(size_t)playSourceIndex_].id;
+    }
+    if (pendingTracksSet_ && playAudioIndex_ < 0) {
+        request.audioLanguage = pendingTracks_.audioLanguage;
     }
     if (!player_->open(client_, item.id, height, startSeconds, request, error)) {
         toast(error.empty() ? "Could not start playback" : error);
@@ -4279,7 +4309,6 @@ void App::handlePlaybackEnded()
         return;
     }
 
-    toast("Looking for the next episode");
     const std::string seriesId = finished.seriesId;
     const std::string seasonId = finished.seasonId;
 
@@ -4292,23 +4321,193 @@ void App::handlePlaybackEnded()
             if (episodes[i].id == finishedId) { next = episodes[i + 1]; break; }
         }
 
+        // The last of a season leads into the first of the next one.
+        if (next.id.empty() && !episodes.empty() &&
+            episodes.back().id == finishedId) {
+            std::vector<JfItem> seasons = client_.seasons(seriesId, error);
+            for (size_t i = 0; i + 1 < seasons.size(); ++i) {
+                if (seasons[i].id != seasonId) continue;
+                std::vector<JfItem> following =
+                    client_.episodes(seriesId, seasons[i + 1].id, error);
+                if (!following.empty()) next = following.front();
+                break;
+            }
+        }
+
         pool_.post([this, next] {
+            // Whatever comes next, this stream is finished: the server can
+            // stop, and a console can have its memory back.
+            stopPlayback();
             if (next.id.empty()) {
-                // End of the season, or the list did not come back.
                 toast("That was the last episode");
-                stopPlayback();
                 screen_ = Screen::Detail;
                 return;
             }
-            LOGF("[player] continuing with %s", next.name.c_str());
-            detailItem_ = next;
-            startPlayback(next, true);
+            upNext_      = next;
+            upNextShown_ = true;
+            const uint64_t now = Platform::NowMs();
+            const bool awake = now - lastInputMs_ < kStillWatchingMs;
+            upNextDeadlineMs_ = (Profiles::Current().autoplayNext && awake)
+                              ? now + kUpNextCountdownMs : 0;
+            LOGF("[player] up next: %s%s", next.name.c_str(),
+                 upNextDeadlineMs_ ? "" : ", waiting to be asked");
         });
     });
 }
 
+void App::playUpNext()
+{
+    if (!upNextShown_) return;
+    const JfItem next = upNext_;
+    upNextShown_ = false;
+    LOGF("[player] continuing with %s", next.name.c_str());
+    detailItem_ = next;
+    startPlayback(next, true);
+}
+
+void App::cancelUpNext()
+{
+    upNextShown_ = false;
+    // The page of the one that is next, since that is where a person who
+    // stopped here would carry on from.
+    detailStack_.clear();
+    openDetailItem(upNext_);
+}
+
+void App::drawUpNext()
+{
+    render_.clear(Palette::Background);
+    const uint64_t now = Platform::NowMs();
+
+    // Sized from the screen: 480 lines on the oldest machine, overscan and
+    // all, has to hold it too.
+    const int margin = std::max(40, logicalW_ / 16);
+    const int width  = std::min(logicalW_ - margin * 2, 1000);
+    const int left   = (logicalW_ - width) / 2;
+
+    // A still beside the words where there is room for both, above them
+    // where there is not.
+    const bool beside = width >= 760;
+    const int stillW = beside ? width * 2 / 5 : width;
+    const int stillH = (stillW * 9) / 16;
+
+    // Centred top to bottom: the block is about the still's height plus the
+    // buttons under it, and the screen around it is otherwise empty.
+    const int blockH = render_.lineHeight(FontSize::Small) + 12 +
+                       (beside ? stillH + 24 + 56 : stillH * 2 / 3 + 260);
+    int y = std::max(kTopBarHeight / 2, (logicalH_ - blockH) / 2);
+
+    render_.drawText("Up next", left, y, FontSize::Small, Palette::Accent);
+    y += render_.lineHeight(FontSize::Small) + 12;
+    const SDL_Rect still = { left, y, stillW, beside ? stillH : stillH * 2 / 3 };
+    render_.fillRoundedRect(still, 8, Palette::Panel);
+    if (SDL_Texture* tex = art_->get(upNext_.id, upNext_.primaryTag,
+                                     still.w, still.h, upNext_.artUrl)) {
+        render_.drawTextureCover(tex, still);
+    }
+
+    const int textX = beside ? left + stillW + 32 : left;
+    const int textW = beside ? width - stillW - 32 : width;
+    int ty = beside ? y : y + still.h + 20;
+
+    if (!upNext_.seriesName.empty()) {
+        render_.drawTextClipped(upNext_.seriesName, textX, ty, textW,
+                                FontSize::Body, Palette::TextDim);
+        ty += render_.lineHeight(FontSize::Body) + 4;
+    }
+    std::string title = upNext_.name;
+    if (upNext_.indexNumber > 0) {
+        title = "S" + bj::ToString(upNext_.parentIndexNumber) + ":E" +
+                bj::ToString(upNext_.indexNumber) + "  " + title;
+    }
+    ty += render_.drawTextWrapped(title, textX, ty, textW, FontSize::Title,
+                                  Palette::Text, 2);
+    ty += 10;
+    if (!upNext_.overview.empty() && logicalH_ > 600) {
+        ty += render_.drawTextWrapped(upNext_.overview, textX, ty, textW,
+                                      FontSize::Small, Palette::TextDim, 3);
+        ty += 10;
+    }
+
+    // How long is left, as words and as a bar running down to nothing.
+    std::string when;
+    if (upNextDeadlineMs_ != 0) {
+        const uint64_t left_ms = upNextDeadlineMs_ > now ? upNextDeadlineMs_ - now : 0;
+        when = "Starting in " + bj::ToString((int)((left_ms + 999) / 1000));
+        const SDL_Rect bar = { textX, ty + render_.lineHeight(FontSize::Body) + 8,
+                               textW, 4 };
+        render_.fillRoundedRect(bar, 2, Palette::PanelHi);
+        SDL_Rect fill = bar;
+        fill.w = (int)((double)bar.w * (double)left_ms / (double)kUpNextCountdownMs);
+        if (fill.w > 0) render_.fillRoundedRect(fill, 2, Palette::Accent);
+    } else {
+        when = Profiles::Current().autoplayNext ? "Still watching?"
+                                                : "Ready when you are";
+    }
+    render_.drawText(when, textX, ty, FontSize::Body, Palette::Text);
+    ty += render_.lineHeight(FontSize::Body) + 28;
+
+    const int bw = 180, bh = 56, gap = 16;
+    const int by = std::max(ty, beside ? y + stillH + 24 : ty);
+    const SDL_Rect play   = { textX, by, bw, bh };
+    const SDL_Rect cancel = { textX + bw + gap, by, bw, bh };
+    noteZone(play,   Action::Accept);
+    noteZone(cancel, Action::Back);
+    // The filled one is what A does; an outline on top only muddies it.
+    drawButton(play,   "Play now", true,  false);
+    drawButton(cancel, "Not now",  false, false);
+}
+
+void App::rememberTracks()
+{
+    if (playingItem_.seriesId.empty()) return;
+    const JfMediaSource* source = playPlan_.source();
+    if (!source) return;
+
+    TrackChoice choice;
+    choice.seriesId = playingItem_.seriesId;
+    if (const JfStream* audio = source->streamAt(playAudioIndex_)) {
+        choice.audioLanguage = audio->language;
+    }
+    if (playSubtitleIndex_ < 0) {
+        choice.subtitlesOff = true;
+    } else if (const JfStream* sub = source->streamAt(playSubtitleIndex_)) {
+        choice.subtitleLanguage = sub->language;
+        choice.subtitleForced   = sub->isForced;
+    }
+    Profiles::Update(ApplyTrackChoice, &choice);
+}
+
+bool App::applyRememberedSubtitles(const JellyfinClient::PlaybackPlan& plan)
+{
+    if (pendingTracks_.subtitlesOff) return true;   // off stays off
+    if (pendingTracks_.subtitleLanguage.empty()) return false;
+
+    const JfMediaSource* source = plan.source();
+    if (!source) return false;
+    // Text only: a bitmap track is burned into the picture, and asking for
+    // one here would restart the stream that has only just begun.
+    const JfStream* best = nullptr;
+    for (const JfStream* stream : source->ofType("Subtitle")) {
+        if (!stream->isText) continue;
+        if (stream->language != pendingTracks_.subtitleLanguage) continue;
+        if (!best || stream->isForced == pendingTracks_.subtitleForced) best = stream;
+    }
+    if (!best) return false;
+    playSubtitleIndex_ = best->index;
+    loadSubtitleTrack(best->index);
+    LOGF("[player] subtitles %s, as chosen for this series",
+         pendingTracks_.subtitleLanguage.c_str());
+    return true;
+}
+
 void App::handlePlayerAction(Action action)
 {
+    if (upNextShown_) {
+        if (action == Action::Accept) playUpNext();
+        else if (action == Action::Back) cancelUpNext();
+        return;
+    }
     controlsUntilMs_ = Platform::NowMs() + 4000;
 
     if (playerMenuOpen_) { handlePlayerMenuAction(action); return; }
@@ -5495,6 +5694,7 @@ void App::handleAction(Action action)
 {
     if (action == Action::Quit) { running_ = false; return; }
     if (action == Action::None) return;
+    lastInputMs_ = Platform::NowMs();
 
     // Back unwinds whatever is on top before it unwinds the page: the drawer
     // first, then anything being typed into, then the screen itself.
@@ -5920,6 +6120,11 @@ void App::handleSettingsAction(Action action)
                                     Profiles::Current().videoAudioWhenLocked ? 0 : 1 };
               Profiles::Update(ApplyPlaybackEdit, &edit); }
             settings_.save();
+            break;
+        case SettingAction::AutoplayNext:
+            { PlaybackEdit edit = { nullptr, &Profile::autoplayNext,
+                                    Profiles::Current().autoplayNext ? 0 : 1 };
+              Profiles::Update(ApplyPlaybackEdit, &edit); }
             break;
         case SettingAction::Diagnostics:
             settings_.diagnostics = !settings_.diagnostics;
@@ -7046,7 +7251,8 @@ void App::updateScroll()
 // BJ_REPLAY="@settings Down Return F2 wait Escape quit" walks the desktop
 // build through a screen and screenshots it, for checking a layout without
 // a pad or a person. Key names are SDL's; "wait" holds for a second, "quit"
-// ends, and "@settings" or "@servers" jumps straight to that screen.
+// ends, "@settings" or "@servers" jumps straight to that screen, and
+// "@detail:<id>" opens an item's page.
 void App::replayKeys()
 {
     static const char* script = std::getenv("BJ_REPLAY");
@@ -7072,6 +7278,14 @@ void App::replayKeys()
     // the server answered.
     if (word == "@settings") { showSettings(screen_); return; }
     if (word == "@servers")  { showServers(); return; }
+    // "@detail:<item id>" opens that item's page, fetched as a tile would.
+    if (word.rfind("@detail:", 0) == 0) {
+        JfItem item;
+        item.id = word.substr(8);
+        detailStack_.clear();
+        openDetailItem(item);
+        return;
+    }
 
     SDL_Event key;
     std::memset(&key, 0, sizeof(key));
@@ -7396,7 +7610,7 @@ bool App::frame()
 
     // Creating a texture synchronizes with the GPU on this renderer, and
     // none of it is needed while a film is on screen.
-    const bool film = (screen_ == Screen::Playing &&
+    const bool film = (screen_ == Screen::Playing && !upNextShown_ &&
                        !(player_ && player_->audioOnly()));
     if (!film) {
         art_->processCompleted(2);
@@ -7413,9 +7627,13 @@ bool App::frame()
                 playPlan_ = plan;
                 playSourceIndex_ = plan.sourceIndex;
                 if (playAudioIndex_ < 0) playAudioIndex_ = plan.audioIndex;
+                const bool remembered = pendingTracksSet_ &&
+                                        applyRememberedSubtitles(plan);
+                pendingTracksSet_ = false;
                 // Only adopt the server's subtitle default the first time,
                 // so turning subtitles off does not undo itself on a seek.
-                if (playSubtitleIndex_ < 0 && subtitleCues_.empty() &&
+                if (!remembered &&
+                    playSubtitleIndex_ < 0 && subtitleCues_.empty() &&
                     plan.subtitleIndex >= 0) {
                     playSubtitleIndex_ = plan.subtitleIndex;
                     loadSubtitleTrack(plan.subtitleIndex);
@@ -7426,6 +7644,10 @@ bool App::frame()
         if (player_ && player_->state() == Player::State::Ended &&
             player_->queuedFrames() == 0) {
             handlePlaybackEnded();
+        }
+        if (upNextShown_ && upNextDeadlineMs_ != 0 &&
+            Platform::NowMs() >= upNextDeadlineMs_) {
+            playUpNext();
         }
 
         // So resume works from any client, and a crash loses little.
@@ -7943,6 +8165,10 @@ void App::drawChrome()
                       "      $Y  Repeat      $B  Stop"
                     : "$A  Pause      $L/$R  Track      Up/Down  Panel"
                       "      $X  Shuffle      $Y  Repeat      $B  Stop";
+                break;
+            }
+            if (upNextShown_) {
+                hints = touch ? "" : "$A  Play now      $B  Not now";
                 break;
             }
             hints = playerMenuOpen_
@@ -9748,6 +9974,15 @@ std::vector<App::SettingsEntry> App::settingsRows() const
         locked.toggle = true;
         rows.push_back(locked);
 #endif
+
+        heading("SHOWS");
+        SettingsEntry next = { SettingAction::AutoplayNext, "Play the next episode",
+                               profile.autoplayNext
+                                   ? "on its own, after a 15 second countdown"
+                                   : "only when asked",
+                               "", false, profile.autoplayNext ? 1 : 0 };
+        next.toggle = true;
+        rows.push_back(next);
         return rows;
     }
 
@@ -11467,6 +11702,7 @@ void App::applyPlayerMenuChoice(int tab, int row)
         if (row < 0 || row >= (int)audio.size()) return;
         if (audio[(size_t)row]->index == playAudioIndex_) return;
         playAudioIndex_ = audio[(size_t)row]->index;
+        rememberTracks();
         restartPlaybackWithTracks();
         return;
     }
@@ -11477,6 +11713,7 @@ void App::applyPlayerMenuChoice(int tab, int row)
             subtitleCues_.clear();
             subtitleCueHint_ = 0;
             ++subtitleRequestId_;
+            rememberTracks();
             toast("Subtitles off");
             return;
         }
@@ -11486,6 +11723,7 @@ void App::applyPlayerMenuChoice(int tab, int row)
         const JfStream* stream = subs[(size_t)which];
         if (stream->index == playSubtitleIndex_) return;
         playSubtitleIndex_ = stream->index;
+        rememberTracks();
         if (stream->isText) {
             // Fetched and drawn here, so the stream itself is untouched.
             loadSubtitleTrack(stream->index);
@@ -11729,6 +11967,7 @@ void App::drawPlayerMenu()
 
 void App::drawPlayer()
 {
+    if (upNextShown_) { drawUpNext(); return; }
     render_.clear({ 0, 0, 0 });
 
     const Player::State state = player_ ? player_->state() : Player::State::Idle;

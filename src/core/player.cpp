@@ -384,6 +384,23 @@ void Player::downloadThread(JellyfinClient* client, std::string itemId,
     JellyfinClient::PlaybackPlan plan;
     if (!client->playbackInfo(itemId, request, plan, error)) { setFailed(error); return; }
 
+    // Resolved here, between the server's description of the file and the
+    // URL built from it, so a remembered language costs no second start.
+    if (request.audioIndex < 0 && !request.audioLanguage.empty()) {
+        if (const JfMediaSource* source = plan.source()) {
+            const JfStream* best = nullptr;
+            for (const JfStream* stream : source->ofType("Audio")) {
+                if (stream->language != request.audioLanguage) continue;
+                if (!best || (stream->isDefault && !best->isDefault)) best = stream;
+            }
+            if (best && best->index != plan.audioIndex) {
+                LOGF("[player] audio %s, as chosen for this series",
+                     request.audioLanguage.c_str());
+                plan.audioIndex = best->index;
+            }
+        }
+    }
+
     {
         bj::ScopedLock lock(mutex_);
         playSessionId_ = plan.playSessionId;

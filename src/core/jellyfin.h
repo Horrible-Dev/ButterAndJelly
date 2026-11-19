@@ -445,6 +445,10 @@ public:
     struct PlaybackRequest {
         std::string mediaSourceId;
         int     audioIndex    = -1;   // -1 keeps the source's own default
+        // With no index, the first audio track in this language, if the
+        // source has one. How a choice made on one episode carries to the
+        // next, where the numbering may differ.
+        std::string audioLanguage;
         int     subtitleIndex = -1;   // -1 keeps the default, -2 means none
         int64_t startTicks    = 0;
         int     maxBitrate    = 0;

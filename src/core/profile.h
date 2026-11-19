@@ -26,6 +26,17 @@ struct WatchService {
     std::string logoPath;   // TMDB image path, empty until one is fetched
 };
 
+// The tracks somebody settled on for a series, so the next episode starts
+// the same way. By language rather than stream number: the numbering moves
+// from one file to the next, and the language is what was being chosen.
+struct TrackChoice {
+    std::string seriesId;
+    std::string audioLanguage;     // empty: the file's own default
+    std::string subtitleLanguage;  // empty with subtitlesOff false: default
+    bool        subtitleForced = false;
+    bool        subtitlesOff   = false;
+};
+
 struct Profile {
     // What to call this person. Empty until there is a screen that asks,
     // which there is not yet.
@@ -60,6 +71,19 @@ struct Profile {
     int  maxFramerate   = 0;
     int  audioBitrate   = 192;
     bool videoAudioWhenLocked = false;
+    // At the end of an episode, the next one starts after a countdown
+    // rather than waiting to be asked.
+    bool autoplayNext = true;
+    // Newest first, and only so many: a series nobody has opened in a long
+    // time can start from its defaults again.
+    std::vector<TrackChoice> seriesTracks;
+    static constexpr size_t kMaxSeriesTracks = 100;
+    const TrackChoice* tracksFor(const std::string& seriesId) const {
+        for (size_t i = 0; i < seriesTracks.size(); ++i) {
+            if (seriesTracks[i].seriesId == seriesId) return &seriesTracks[i];
+        }
+        return nullptr;
+    }
     // False for a profile written before these lived here, which is how the
     // values kept beside the window geometry find their way over once.
     bool playbackSet = false;

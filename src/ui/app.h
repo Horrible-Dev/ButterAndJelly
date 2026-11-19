@@ -497,7 +497,7 @@ private:
         Display, VideoMode, Playback,
         PlaybackMore,            // opens the playback page
         VideoBitrate, Framerate,
-        AudioFormat, AudioBitrate, VideoAudioWhenLocked,
+        AudioFormat, AudioBitrate, VideoAudioWhenLocked, AutoplayNext,
         Diagnostics, DiagnosticsNote, About,
     };
     enum class SettingsPage { Main, Requests, Playback };
@@ -599,6 +599,32 @@ private:
     int  androidUnitsW_ = 0;
     int  androidUnitsH_ = 0;
     void clampDetailScroll();
+
+    // ---- up next ----------------------------------------------------------
+    // Between one episode and the next: what comes after, and when it starts
+    // on its own. The picture is gone by then, which also suits the Wii U,
+    // where nothing can be drawn over video.
+    JfItem   upNext_;
+    bool     upNextShown_      = false;
+    uint64_t upNextDeadlineMs_ = 0;   // 0 waits to be asked
+    // Any button at all. Two hours without one and the next episode waits,
+    // because whoever was watching is probably asleep.
+    uint64_t lastInputMs_      = 0;
+    static constexpr uint64_t kUpNextCountdownMs = 15000;
+    static constexpr uint64_t kStillWatchingMs   = 2ull * 60 * 60 * 1000;
+    void playUpNext();
+    void cancelUpNext();
+    void drawUpNext();
+
+    // The series' remembered tracks, held from the start of an episode
+    // until the server says which streams it has.
+    TrackChoice pendingTracks_;
+    bool        pendingTracksSet_ = false;
+    // Writes down what is playing now as this series' choice.
+    void rememberTracks();
+    // True when the remembered subtitles were applied, or deliberately off.
+    bool applyRememberedSubtitles(const JellyfinClient::PlaybackPlan& plan);
+
     void drawPlayer();
     void drawToast();
     void drawDebugOverlay();
