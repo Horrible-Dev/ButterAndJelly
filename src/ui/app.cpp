@@ -3439,10 +3439,30 @@ void App::loadSeasons(const std::string& seriesId, const std::string& title)
     curParentId_ = seriesId;
     curSeriesId_ = seriesId;
 
-    pool_.submit([this, seriesId, requestId] {
+    pool_.submit([this, seriesId, title, requestId] {
         std::string error;
         std::vector<JfItem> fetched = client_.seasons(seriesId, error);
         if (fetched.empty() && error.empty()) error = "No seasons here";
+
+        // One season is a folder with one thing in it. Its episodes are
+        // what anybody opening the show wants, so they come straight up,
+        // and Back goes to the shows since the folder was never shown.
+        if (fetched.size() == 1) {
+            const std::string seasonId = fetched[0].id;
+            std::string episodesError;
+            std::vector<JfItem> episodes =
+                client_.episodes(seriesId, seasonId, episodesError);
+            if (!episodes.empty()) {
+                pool_.post([this, episodes, seriesId, seasonId, title, requestId] {
+                    if (requestId != itemsRequestId_) return;
+                    const int episodesId = resetGrid(LevelKind::Episodes, title);
+                    curParentId_ = seasonId;
+                    curSeriesId_ = seriesId;
+                    firstPage(episodesId, episodes, std::string(), 0, 0);
+                });
+                return;
+            }
+        }
         pool_.post([this, fetched, error, requestId] {
             firstPage(requestId, fetched, error, 0, 0);
         });
@@ -6922,8 +6942,9 @@ App::GridMetrics App::gridMetrics() const
     g.originY = kTopBarHeight + 18;
     g.gapX    = 24;
     // Two lines of label live in this gap: title, then year. At 44 the year
-    // was being overlapped by the next row of posters.
-    g.gapY    = 60;
+    // was overlapped by the next row of posters, and at 60 it touched them,
+    // so a caption read as belonging to the row below.
+    g.gapY    = 76;
 
     // A breadcrumb sits above the grid once the user is inside a series.
     if (!navStack_.empty()) g.originY += 40;
