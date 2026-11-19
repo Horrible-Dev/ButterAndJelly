@@ -10769,11 +10769,12 @@ void App::drawDetail()
           ? poster.y + posterH + (detailItem_.partiallyWatched() ? 40 : 26)
           : kTopBarHeight + 40 - scrolled;
 
-    // A way off the page that does not need a keyboard.
+    // A way off the page that does not need a keyboard. It rides the
+    // scroll with the title: pinned, it sat on top of the text below it.
     if (hasPointer()) {
         const int side = SchemeIsTouch(inputScheme_) ? 64 : 50;
         const SDL_Rect back = { logicalW_ - margin - side,
-                                kTopBarHeight + 20, side, side };
+                                kTopBarHeight + 20 - scrolled, side, side };
         noteZone(back, Action::Back);
         render_.fillRoundedRect(back, side / 2,
                                 isPressed(back) ? Palette::PanelHi
@@ -10849,7 +10850,7 @@ void App::drawDetail()
     }
 
     struct Row { const char* label; std::string value; };
-    Row rows[6];
+    Row rows[7];
     int rowCount = 0;
     if (!directors.empty())          rows[rowCount++] = { "Director", directors };
     if (!writers.empty())            rows[rowCount++] = { "Writers",  writers };
@@ -10873,17 +10874,25 @@ void App::drawDetail()
         y += 14;
     }
 
-    // Named, not linked: most of these machines have no browser.
+    // Named, not linked: most of these machines have no browser. A row of
+    // the table like the rest, so its value lines up with theirs.
     if (!links.empty()) {
-        render_.drawTextClipped("Listed on   " + links, textX, y, textW,
-                                FontSize::Small, Palette::TextDim);
-        y += 30;
+        for (int i = rowCount; i > 0; --i) rows[i] = rows[i - 1];
+        rows[0] = { "Listed on", links };
+        ++rowCount;
     }
 
+    // The value column starts after the widest label, measured, since the
+    // fonts differ from one machine to the next.
+    int labelW = 0;
+    for (int i = 0; i < rowCount; ++i) {
+        labelW = std::max(labelW, render_.textWidth(rows[i].label, FontSize::Small));
+    }
+    const int valueX = textX + labelW + 20;
     for (int i = 0; i < rowCount; ++i) {
         render_.drawText(rows[i].label, textX, y, FontSize::Small,
                          Palette::TextDim);
-        render_.drawTextClipped(rows[i].value, textX + 110, y, textW - 110,
+        render_.drawTextClipped(rows[i].value, valueX, y, textX + textW - valueX,
                                 FontSize::Small, Palette::Text);
         y += 28;
     }
@@ -11200,10 +11209,15 @@ int App::detailDeeds(DetailDeed* out) const
                          HitZone::Kind::Trailer, false, false, nullptr };
     }
 #endif
-    out[count++] = { Icon::Heart, "Favorite", Action::Options,
+    out[count++] = { Icon::Heart,
+                     detailItem_.isFavorite ? "Remove from favorites"
+                                            : "Add to favorites",
+                     Action::Options,
                      HitZone::Kind::Action, false, detailItem_.isFavorite,
                      nullptr };
-    out[count++] = { Icon::Check, "Watched", Action::Menu,
+    out[count++] = { Icon::Check,
+                     detailItem_.played ? "Mark unwatched" : "Mark watched",
+                     Action::Menu,
                      HitZone::Kind::Action, false, detailItem_.played,
                      nullptr };
     return count;
@@ -11222,6 +11236,7 @@ int App::drawDetailActions(int x, int y, int width)
     int cursor = x;
     int top    = y;
     int used   = side;
+    int focusedAt = -1;
 
     for (int i = 0; i < count; ++i) {
         if (cursor > x && cursor + side > x + width) {
@@ -11239,25 +11254,56 @@ int App::drawDetailActions(int x, int y, int width)
         }
 
         const bool down = isPressed(box);
-        if (!hasPointer() && detailSimilarFocus_ < 0 &&
-            i == detailActionFocus_) {
-            render_.strokeRect(box, Palette::Accent, 3);
-        }
-        const SDL_Rect at = { box.x + side / 4, box.y + side / 4,
-                              side / 2, side / 2 };
+        // Shown whenever the last thing touched was not a pointer. A Mac
+        // always has a mouse, and keying through this row with no mark on
+        // it meant guessing.
+        const bool focused = !SchemeIsTouch(inputScheme_) &&
+                             detailSimilarFocus_ < 0 && i == detailActionFocus_;
+        if (focused) focusedAt = i;
+
         if (deeds[i].image) {
             // Its own colors and shape: a recolored or squared mark stops
             // being the one people recognize.
             if (!down) render_.fillRoundedRect(box, side / 2, Palette::Panel);
+            if (focused) render_.strokeRect(box, Palette::Accent, 3);
             const SDL_Rect big = { box.x + side / 6, box.y + side / 6,
                                    side - (side / 6) * 2,
                                    side - (side / 6) * 2 };
             drawIconFitted(deeds[i].image, big, down ? 160 : 255);
         } else {
-            drawTransportButton(box, deeds[i].icon, deeds[i].label,
-                                deeds[i].primary, deeds[i].lit, at.w);
+            // A disc behind every glyph, so the row reads as buttons, and
+            // a filled one for where the pad is.
+            render_.fillRoundedRect(box, side / 2,
+                                    focused ? Palette::Accent
+                                  : down    ? Palette::PanelHi
+                                            : Palette::Panel);
+            const int glyph = side / 2;
+            const SDL_Rect at = { box.x + (side - glyph) / 2,
+                                  box.y + (side - glyph) / 2, glyph, glyph };
+            if (deeds[i].icon && render_.hasUiIconFont()) {
+                const Color ink = focused        ? Palette::Text
+                                : deeds[i].lit   ? Palette::Accent
+                                : deeds[i].primary ? Palette::Text
+                                                 : Palette::TextDim;
+                render_.drawUiIcon(deeds[i].icon, at, ink);
+            } else {
+                drawTransportButton(box, deeds[i].icon, deeds[i].label,
+                                    deeds[i].primary, deeds[i].lit, glyph);
+            }
         }
         cursor += side + gap;
+    }
+
+    // What the focused one does, under the row: a glyph alone is a guess
+    // from across a room. Space is kept for it whether or not anything is
+    // focused, so the page does not jump as focus comes and goes.
+    if (!SchemeIsTouch(inputScheme_)) {
+        const int labelTop = y + used + 8;
+        if (focusedAt >= 0) {
+            render_.drawText(deeds[focusedAt].label, x, labelTop,
+                             FontSize::Small, Palette::Text);
+        }
+        used += 8 + render_.lineHeight(FontSize::Small);
     }
     return used;
 }
