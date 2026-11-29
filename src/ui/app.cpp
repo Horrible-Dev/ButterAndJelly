@@ -2411,7 +2411,7 @@ void App::maybeLoadMore()
     if (reach < trigger) return;
 
     pageLoading_ = true;
-    pageLoader_(pageNext_);
+    pageLoader_(pageNext_, itemsRequestId_);
 }
 
 int App::resetGrid(LevelKind kind, const std::string& title)
@@ -2423,6 +2423,8 @@ int App::resetGrid(LevelKind kind, const std::string& title)
     gridScrollPx_ = gridScrollTargetPx_ = 0.0f;
     itemsLoading_ = true;
     errorLine_.clear();
+    // The level above kept its own; this one pages only if it says how.
+    resetPaging();
     return ++itemsRequestId_;
 }
 
@@ -2457,7 +2459,7 @@ void App::loadRequests(int filter)
     const int requestId = beginGridLoad(kRequestFilters[filter].title);
     const std::string which = kRequestFilters[filter].filter;
 
-    pageLoader_ = [this, which, requestId](int page) {
+    pageLoader_ = [this, which](int page, int requestId) {
         pool_.submit([this, which, requestId, page] {
             std::string error;
             SeerrClient::Page info;
@@ -2508,7 +2510,7 @@ void App::loadDiscover()
         discoverGenreName_.empty() ? std::string(mode.title)
                                    : mode.title + (": " + discoverGenreName_));
 
-    pageLoader_ = [this, path, requestId](int page) {
+    pageLoader_ = [this, path](int page, int requestId) {
         pool_.submit([this, path, requestId, page] {
             std::string error;
             SeerrClient::Page info;
@@ -3125,7 +3127,7 @@ void App::loadLibraryItems(int sidebarIndex)
 
     // Before the cache is consulted: a cached listing still pages.
     resetPaging();
-    pageLoader_ = [this, query, requestId](int page) {
+    pageLoader_ = [this, query](int page, int requestId) {
         JfQuery next = query;
         next.startIndex = (page - 1) * kLibraryPageSize;
         pool_.submit([this, next, requestId, page] {
@@ -3199,6 +3201,9 @@ void App::pushCurrentLevel()
     level.itemIndex      = itemIndex_;
     level.scrollPx       = gridScrollPx_;
     level.scrollTargetPx = gridScrollTargetPx_;
+    level.pageLoader     = pageLoader_;
+    level.pageNext       = pageNext_;
+    level.pageTotal      = pageTotal_;
     navStack_.push_back(std::move(level));
 }
 
@@ -3220,6 +3225,11 @@ bool App::popLevel()
     gridScrollTargetPx_ = level.scrollTargetPx;
     itemsLoading_ = false;
     errorLine_.clear();
+    pageLoader_  = std::move(level.pageLoader);
+    pageNext_    = level.pageNext;
+    pageTotal_   = level.pageTotal;
+    // Whatever was being fetched was for the level just left.
+    pageLoading_ = false;
     // Nothing in flight for this level matters any more.
     ++itemsRequestId_;
     return true;
@@ -3300,17 +3310,35 @@ void App::enterItem(int itemIndex)
 
 void App::loadFolder(const std::string& folderId, const std::string& title)
 {
-    const int requestId = beginGridLoad(title);
-    curKind_     = LevelKind::Folder;
+    // One level further in, not a fresh start: Back comes out of it.
+    const int requestId = resetGrid(LevelKind::Folder, title);
     curParentId_ = folderId;
+    screen_      = Screen::Browse;
 
-    pool_.submit([this, folderId, requestId] {
+    JfQuery q;
+    q.parentId = folderId;
+    q.sortBy   = "SortName";
+    q.limit    = kLibraryPageSize;
+
+    pageLoader_ = [this, q](int page, int requestId) {
+        JfQuery next = q;
+        next.startIndex = (page - 1) * kLibraryPageSize;
+        pool_.submit([this, next, requestId, page] {
+            std::string error;
+            int total = 0;
+            std::vector<JfItem> fetched = client_.items(next, error, total);
+            const int following =
+                (next.startIndex + (int)fetched.size() < total && !fetched.empty())
+                    ? page + 1 : 0;
+            pool_.post([this, requestId, fetched, following, total] {
+                appendPage(requestId, fetched, following, total);
+            });
+        });
+    };
+
+    pool_.submit([this, q, requestId] {
         std::string error;
         int total = 0;
-        JfQuery q;
-        q.parentId = folderId;
-        q.sortBy   = "SortName";
-        q.limit    = kLibraryPageSize;
         std::vector<JfItem> fetched = client_.items(q, error, total);
         const int next = ((int)fetched.size() < total && !fetched.empty()) ? 2 : 0;
         pool_.post([this, fetched, error, requestId, next, total] {
@@ -3337,22 +3365,23 @@ void App::loadMusicSection(int section, const std::string& libraryId)
     }
     const LevelKind kind = curKind_;
 
-    pool_.submit([this, kind, libraryId, requestId] {
-        std::string error;
-        int total = 0;
+    // One fetch for every page: where it starts is the only difference.
+    // Playlists come whole, so they never say there is more.
+    auto fetch = [this, kind, libraryId](int startIndex, std::string& error,
+                                         int& total) {
         std::vector<JfItem> fetched;
-
         if (kind == LevelKind::Artists) {
-            fetched = client_.albumArtists(libraryId, error, 0,
+            fetched = client_.albumArtists(libraryId, error, startIndex,
                                            kLibraryPageSize, &total);
         } else if (kind == LevelKind::Playlists) {
-            fetched = client_.playlists(error);
+            if (startIndex == 0) fetched = client_.playlists(error);
             total = (int)fetched.size();
         } else {
             JfQuery q;
-            q.parentId  = libraryId;
-            q.recursive = true;
-            q.limit     = kLibraryPageSize;
+            q.parentId   = libraryId;
+            q.recursive  = true;
+            q.limit      = kLibraryPageSize;
+            q.startIndex = startIndex;
             if (kind == LevelKind::Genres) {
                 q.includeItemTypes = "MusicGenre";
                 q.recursive = false;
@@ -3365,7 +3394,28 @@ void App::loadMusicSection(int section, const std::string& libraryId)
             }
             fetched = client_.items(q, error, total);
         }
+        return fetched;
+    };
 
+    pageLoader_ = [this, fetch](int page, int requestId) {
+        pool_.submit([this, fetch, page, requestId] {
+            const int start = (page - 1) * kLibraryPageSize;
+            std::string error;
+            int total = 0;
+            std::vector<JfItem> fetched = fetch(start, error, total);
+            const int following =
+                (start + (int)fetched.size() < total && !fetched.empty())
+                    ? page + 1 : 0;
+            pool_.post([this, requestId, fetched, following, total] {
+                appendPage(requestId, fetched, following, total);
+            });
+        });
+    };
+
+    pool_.submit([this, fetch, requestId] {
+        std::string error;
+        int total = 0;
+        std::vector<JfItem> fetched = fetch(0, error, total);
         const int next = ((int)fetched.size() < total && !fetched.empty()) ? 2 : 0;
         pool_.post([this, fetched, error, requestId, next, total] {
             firstPage(requestId, fetched, error, next, total);
@@ -7001,11 +7051,23 @@ void App::handleBrowseAction(Action action)
 
     if (action == Action::Refresh) {
         switch (curKind_) {
-            case LevelKind::Library:  openSidebarEntry(libraryIndex_); break;
+            case LevelKind::Library:
+                // Refresh means ask the server, not the copy kept from last time.
+                if (!curParentId_.empty()) itemsCache_.erase(browseCacheKey(curParentId_));
+                openSidebarEntry(libraryIndex_);
+                break;
             case LevelKind::Seasons:  loadSeasons(curSeriesId_, curTitle_); break;
             case LevelKind::Episodes: loadEpisodes(curSeriesId_, curParentId_,
                                                    curTitle_); break;
-            case LevelKind::Folder:   loadFolder(curParentId_, curTitle_); break;
+            case LevelKind::Folder: {
+                // A Seerr genre list is a Folder too, and its id means
+                // nothing to Jellyfin.
+                std::string discoverPath;
+                if (!ParseSeerrPathId(curParentId_, discoverPath)) {
+                    loadFolder(curParentId_, curTitle_);
+                }
+                break;
+            }
             case LevelKind::Albums:
             case LevelKind::Artists:
             case LevelKind::Genres:

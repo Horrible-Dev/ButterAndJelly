@@ -62,6 +62,10 @@ struct BrowseLevel {
     int   itemIndex      = 0;
     float scrollPx       = 0.0f;
     float scrollTargetPx = 0.0f;
+    // Where the listing had got to, so it carries on paging on the way back.
+    std::function<void(int page, int requestId)> pageLoader;
+    int   pageNext       = 0;
+    int   pageTotal      = 0;
 };
 
 enum class Screen {
@@ -1026,7 +1030,9 @@ private:
     std::atomic<bool> itemsLoading_{ false };
 
     // Paging. pageNext_ is zero once the server has nothing more.
-    std::function<void(int)> pageLoader_;
+    // Told which listing it is fetching for when it is called rather than
+    // when it is made, so a listing returned to still pages.
+    std::function<void(int page, int requestId)> pageLoader_;
     int  pageNext_  = 0;
     int  pageTotal_ = 0;    // what the server says it holds, 0 when unknown
     std::atomic<bool> pageLoading_{ false };
