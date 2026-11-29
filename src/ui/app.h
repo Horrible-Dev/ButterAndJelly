@@ -136,6 +136,7 @@ struct HitZone {
         MiniToggle,  // that strip's play and pause
         SimilarTile, // a poster in More Like This, index into that list
         Trailer,     // opens the trailer link, index unused
+        DetailDeed,  // a circle under the title, index into detailDeeds()
         EditServer,  // that server's gear, index into savedServers_
         SheetRow,    // a row of the panel over the Servers list,
                      // index is row * 100 + which swatch, 0 for the row itself
@@ -405,6 +406,11 @@ private:
     void handleHomeAction(Action action);
     // True when the sidebar's Search entry is the one selected.
     bool onSearchScreen() const;
+    // Inside something rather than at the top of a library.
+    bool drilledIn() const { return drill_ || !navStack_.empty(); }
+    void beginDrill();
+    bool endDrill();
+    void openDetailSeries();
     void beginSearch();
     // Ours, because SDL_StartTextInput raises the console's own and takes
     // the app down with it.
@@ -944,6 +950,11 @@ private:
     std::string curParentId_;
     std::string curSeriesId_;
     std::vector<BrowseLevel> navStack_;   // levels to return to
+    // A list opened from a page that is not one: a show's page, a search
+    // result, a Home tile. Back from its top goes back to that page, and
+    // the sidebar entry underneath (Search, say) is not what is showing.
+    bool                     drill_          = false;
+    Screen                   drillReturn_    = Screen::Home;
 
     int   itemIndex_ = 0;
     // Scroll is tracked in pixels and eased toward its target, so the grid

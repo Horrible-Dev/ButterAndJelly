@@ -2254,6 +2254,7 @@ void App::switchSource(MediaSource source)
     items_.clear();
     homeRows_.clear();
     navStack_.clear();
+    drill_ = false;
     itemIndex_ = 0;
     rebuildSidebar();
     libraryIndex_ = 0;
@@ -2297,6 +2298,7 @@ void App::openSidebarEntry(int index)
 
     if (index < 0 || index >= (int)sidebar_.size()) return;
 
+    drill_ = false;
     musicOpen_ = (sidebar_[(size_t)index].kind == SidebarEntry::Kind::Library &&
                   isMusicLibrary(sidebar_[(size_t)index].libraryId));
     libraryIndex_ = index;
@@ -2391,7 +2393,7 @@ void App::maybeLoadMore()
 
     if (curKind_ == LevelKind::Tracks) {
         const int listBody = logicalH_ - kTopBarHeight - 24 - kHintBarHeight - 12;
-        const int header   = navStack_.empty() ? 0 : trackHeaderHeight();
+        const int header   = drilledIn() ? trackHeaderHeight() : 0;
         const int lastRow  = (int)((gridScrollPx_ - header + listBody) /
                                    kTrackRowHeight);
         if (lastRow + 1 > reach) reach = lastRow + 1;
@@ -2429,6 +2431,7 @@ int App::beginGridLoad(const std::string& title)
     const int requestId = resetGrid(LevelKind::Library, title);
     curParentId_.clear();
     navStack_.clear();
+    drill_ = false;
     screen_ = Screen::Browse;
     resetPaging();
     return requestId;
@@ -3097,6 +3100,7 @@ void App::loadLibraryItems(int sidebarIndex)
 
     // Switching libraries starts a fresh navigation path.
     navStack_.clear();
+    drill_ = false;
     curKind_     = LevelKind::Library;
     curTitle_    = sidebar_[sidebarIndex].title;
     curParentId_ = sidebar_[sidebarIndex].libraryId;
@@ -3531,10 +3535,10 @@ bool App::openMusicItem(const JfItem& item, const std::vector<JfItem>& list,
     const bool list_  = (item.type == "Playlist");
     if (!album && !artist && !genre && !list_) return false;
 
-    // Reachable from the home screen, which is not a level to come back to.
-    if (screen_ == Screen::Browse) pushCurrentLevel();
-    else                           navStack_.clear();
-    screen_ = Screen::Browse;
+    // Inside a library it is one more level. From Home, Search or a page
+    // it is a trip that Back brings home again.
+    if (screen_ == Screen::Browse && (drill_ || !onSearchScreen())) pushCurrentLevel();
+    else                                                           beginDrill();
 
     if (album)       loadAlbumTracks(item);
     else if (artist) loadArtistAlbums(item);
@@ -4954,7 +4958,7 @@ void App::scrollBy(float pixels)
 
     if (curKind_ == LevelKind::Tracks) {
         const int listBody = logicalH_ - kTopBarHeight - 24 - kHintBarHeight - 12;
-        const int header   = navStack_.empty() ? 0 : trackHeaderHeight();
+        const int header   = drilledIn() ? trackHeaderHeight() : 0;
         const float maxScroll = (float)std::max(
             0, header + (int)items_.size() * kTrackRowHeight - listBody);
 
@@ -5036,7 +5040,7 @@ void App::realignFocus()
     if (screen_ != Screen::Browse || items_.empty()) return;
 
     if (curKind_ == LevelKind::Tracks) {
-        const int header = navStack_.empty() ? 0 : trackHeaderHeight();
+        const int header = drilledIn() ? trackHeaderHeight() : 0;
         const int row = ((int)gridScrollPx_ - header + kTrackRowHeight - 1)
                         / kTrackRowHeight;
         itemIndex_ = std::min(std::max(row, 0), (int)items_.size() - 1);
@@ -5388,6 +5392,16 @@ void App::tapZone(const HitZone& zone)
             return;
         }
 
+        case HitZone::Kind::DetailDeed: {
+            DetailDeed deeds[kMaxDetailDeeds];
+            const int count = detailDeeds(deeds);
+            if (zone.index < 0 || zone.index >= count) return;
+            detailSimilarFocus_ = -1;
+            detailActionFocus_  = zone.index;
+            activateDetailDeed(deeds[zone.index]);
+            return;
+        }
+
         case HitZone::Kind::Trailer:
 #if BJ_HAS_BROWSER
             // Handed to the system, which knows what a YouTube link is and
@@ -5542,6 +5556,7 @@ void App::tapZone(const HitZone& zone)
             bottomBarFocused_ = false;
             musicSection_ = zone.index;
             navStack_.clear();
+            drill_ = false;
             loadMusicSection(musicSection_, musicLibraryId_);
             return;
 
@@ -5696,7 +5711,7 @@ bool App::atRootScreen() const
             // The sidebar is the last stop before the door.
             return sidebarFocused_;
         case Screen::Browse:
-            return navStack_.empty() && sidebarFocused_ && !browseMenuOpen_;
+            return !drilledIn() && sidebarFocused_ && !browseMenuOpen_;
 #endif
         default:
             return false;
@@ -6298,8 +6313,35 @@ void App::handleHomeAction(Action action)
 
 bool App::onSearchScreen() const
 {
-    return libraryIndex_ >= 0 && libraryIndex_ < (int)sidebar_.size() &&
+    return !drill_ &&
+           libraryIndex_ >= 0 && libraryIndex_ < (int)sidebar_.size() &&
            sidebar_[libraryIndex_].kind == SidebarEntry::Kind::Search;
+}
+
+void App::beginDrill()
+{
+    drill_       = true;
+    drillReturn_ = screen_;
+    navStack_.clear();
+    sidebarFocused_ = false;
+    screen_      = Screen::Browse;
+}
+
+bool App::endDrill()
+{
+    if (!drill_) return false;
+    drill_  = false;
+    // Search lives on Browse, so going back to it is only dropping the flag.
+    screen_ = drillReturn_;
+    if (screen_ == Screen::Home && homeRows_.empty() && !homeLoading_) loadHome();
+    return true;
+}
+
+void App::openDetailSeries()
+{
+    const JfItem series = detailItem_;
+    beginDrill();
+    loadSeasons(series.id, series.name);
 }
 
 namespace {
@@ -6628,6 +6670,7 @@ void App::beginSearch()
     curKind_  = LevelKind::Library;
     curTitle_ = "Search";
     navStack_.clear();
+    drill_ = false;
     searchOnField_  = true;
     searchScrollPx_ = 0.0f;
     beginTextEntry(KeyboardFor::Search, searchAsked_);
@@ -6901,7 +6944,7 @@ void App::handleBrowseAction(Action action)
     if (browseMenuOpen_) { handleBrowseMenuAction(action); return; }
     if (onSearchScreen()) { handleSearchAction(action); return; }
 
-    if (musicOpen_ && haveMusic_ && navStack_.empty() && !sidebarFocused_ &&
+    if (musicOpen_ && haveMusic_ && !drilledIn() && !sidebarFocused_ &&
         (action == Action::PageUp || action == Action::PageDown)) {
         const int step = (action == Action::PageDown) ? 1 : -1;
         musicSection_ = (musicSection_ + step + kMusicSectionCount) %
@@ -6965,7 +7008,7 @@ void App::handleBrowseAction(Action action)
             case LevelKind::Artists:
             case LevelKind::Genres:
             case LevelKind::Playlists:
-                if (navStack_.empty()) openSidebarEntry(libraryIndex_);
+                if (!drilledIn()) openSidebarEntry(libraryIndex_);
                 break;
             case LevelKind::Tracks:
                 break;   // already in hand, from the album or playlist
@@ -7017,6 +7060,7 @@ void App::handleBrowseAction(Action action)
         case Action::Back:
             // Back climbs out of a series before it leaves the library.
             if (popLevel()) return;
+            if (endDrill()) return;
 #if BJ_HANDHELD
             // There is no visible sidebar focus on a phone, so moving it
             // looks like the press did nothing. The page above a library is
@@ -7105,6 +7149,7 @@ void App::activateDetailDeed(const DetailDeed& deed)
     switch (deed.action) {
         case Action::Accept:
             if (detailItem_.source == MediaSource::Seerr) requestDetailItem();
+            else if (detailItem_.type == "Series")        openDetailSeries();
             else                                          startPlayback(detailItem_, false);
             break;
         case Action::Refresh: startPlayback(detailItem_, true); break;
@@ -7142,6 +7187,7 @@ void App::handleDetailAction(Action action)
         (action == Action::Left || action == Action::Right)) {
         DetailDeed deeds[kMaxDetailDeeds];
         const int count = detailDeeds(deeds);
+        if (detailActionFocus_ >= count) detailActionFocus_ = count - 1;
         if (count > 0) {
             detailActionFocus_ += (action == Action::Right) ? 1 : -1;
             if (detailActionFocus_ < 0)      detailActionFocus_ = 0;
@@ -7152,7 +7198,12 @@ void App::handleDetailAction(Action action)
     if (detailSimilarFocus_ < 0 && action == Action::Accept) {
         DetailDeed deeds[kMaxDetailDeeds];
         const int count = detailDeeds(deeds);
-        if (detailActionFocus_ >= 0 && detailActionFocus_ < count) {
+        // The row changes under the focus: Mark watched takes Start over
+        // away, and the full record can add a trailer. Clamped rather than
+        // falling through to Play, which is not what was on screen.
+        if (detailActionFocus_ >= count) detailActionFocus_ = count - 1;
+        if (detailActionFocus_ < 0 && count > 0) detailActionFocus_ = 0;
+        if (detailActionFocus_ >= 0) {
             activateDetailDeed(deeds[detailActionFocus_]);
             return;
         }
@@ -7188,11 +7239,12 @@ void App::handleDetailAction(Action action)
             leaveDetail();
             break;
         case Action::Accept:
-            startPlayback(detailItem_, false);
+            if (detailItem_.type == "Series") openDetailSeries();
+            else                              startPlayback(detailItem_, false);
             break;
         case Action::Refresh:
             // Y starts again from the beginning when a resume point exists.
-            startPlayback(detailItem_, true);
+            if (detailItem_.type != "Series") startPlayback(detailItem_, true);
             break;
         case Action::Options:
             toggleDetailFavorite();
@@ -7264,7 +7316,7 @@ void App::clampGridScroll()
 
     if (curKind_ == LevelKind::Tracks) {
         const int listBody = logicalH_ - kTopBarHeight - 24 - kHintBarHeight - 12;
-        const int header   = navStack_.empty() ? 0 : trackHeaderHeight();
+        const int header   = drilledIn() ? trackHeaderHeight() : 0;
         const int rowTop    = header + itemIndex_ * kTrackRowHeight;
         const int rowBottom = rowTop + kTrackRowHeight;
 
@@ -8179,7 +8231,7 @@ void App::drawChrome()
                     break;
                 }
                 hints  = drillable ? "$A  Open" : "$A  Details";
-                hints += navStack_.empty() ? "      " BJ_HINT_LIBS : "      $B  Back";
+                hints += drilledIn() ? "      $B  Back" : "      " BJ_HINT_LIBS;
                 if (curKind_ == LevelKind::Library) {
                     if (activeSource_ == MediaSource::Seerr) {
                         if (!discoverGenres_.empty()) hints += "      $X  Genre";
@@ -8223,6 +8275,8 @@ void App::drawChrome()
             if (detailItem_.source == MediaSource::Seerr) {
                 hints = detailItem_.requestStatus > 0
                     ? "$B  Back" : "$A  Request      $B  Back";
+            } else if (detailItem_.type == "Series") {
+                hints = "$A  Episodes      $X  Favorite      $S  Mark watched      $B  Back";
             } else {
                 hints = detailItem_.partiallyWatched()
                     ? "$A  Resume      $Y  From the start      $X  Favorite      $S  Mark watched      $B  Back"
@@ -10729,7 +10783,7 @@ void App::drawTrackList()
     int top = bodyTop - (int)(gridScrollPx_ + 0.5f);
 
     // Absent when the list is every song rather than one record.
-    const bool oneRecord = !navStack_.empty();
+    const bool oneRecord = drilledIn();
     if (oneRecord) top += drawAlbumHeader(top, left, width);
 
     const int rowHeight = kTrackRowHeight;
@@ -11279,7 +11333,10 @@ int App::drawFactRow(int x, int y, int width)
         facts[count].chip = false;
         ++count;
     }
-    if (detailItem_.source != MediaSource::Seerr && !detailItem_.played) {
+    // A show's runtime is one episode's, which says nothing about when the
+    // show ends.
+    if (detailItem_.source != MediaSource::Seerr && !detailItem_.played &&
+        detailItem_.type != "Series") {
         plain(EndsAtText(detailItem_.runtimeSeconds()));
     }
     if (count == 0) return 0;
@@ -11502,11 +11559,17 @@ int App::detailDeeds(DetailDeed* out) const
         return count;
     }
 
-    out[count++] = { Icon::Play,
-                     detailItem_.partiallyWatched() ? "Resume" : "Play",
-                     Action::Accept, HitZone::Kind::Action, true, false,
-                     nullptr };
-    if (detailItem_.partiallyWatched()) {
+    // A show is a way into its seasons, not something to play.
+    if (detailItem_.type == "Series") {
+        out[count++] = { Icon::Next, "Episodes", Action::Accept,
+                         HitZone::Kind::Action, true, false, nullptr };
+    } else {
+        out[count++] = { Icon::Play,
+                         detailItem_.partiallyWatched() ? "Resume" : "Play",
+                         Action::Accept, HitZone::Kind::Action, true, false,
+                         nullptr };
+    }
+    if (detailItem_.partiallyWatched() && detailItem_.type != "Series") {
         out[count++] = { Icon::Repeat, "Start over", Action::Refresh,
                          HitZone::Kind::Action, false, false, nullptr };
     }
@@ -11552,13 +11615,9 @@ int App::drawDetailActions(int x, int y, int width)
             used  += side + gap;
         }
         const SDL_Rect box = { cursor, top, side, side };
-        if (pointer) {
-            if (deeds[i].kind == HitZone::Kind::Action) {
-                noteZone(box, deeds[i].action);
-            } else {
-                noteZone(box, deeds[i].kind, 0);
-            }
-        }
+        // By index rather than by action: Accept from a pad means whatever
+        // the pad is on, and a click means the circle under the pointer.
+        if (pointer) noteZone(box, HitZone::Kind::DetailDeed, i);
 
         const bool down = isPressed(box);
         // Shown whenever the last thing touched was not a pointer. A Mac
