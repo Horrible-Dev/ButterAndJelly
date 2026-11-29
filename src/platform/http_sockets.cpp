@@ -715,12 +715,16 @@ bool GetToFile(const std::string& url, const std::string& path,
 
 HttpResponse GetStreaming(const std::string& url, const HttpSink& sink,
                           const HttpHeaders& headers,
-                          const HttpLengthFn& onLength)
+                          const HttpLengthFn& onLength,
+                          const HttpAliveFn& keepGoing)
 {
     bool stopped = false;
     bool told    = false;
+    // Asked as each read lands, which is the only time this reader has
+    // control. A server gone quiet is left to the socket's own timeout.
     HttpResponse response = Perform("GET", url, nullptr, headers,
-        [&sink, &stopped](const uint8_t* data, size_t length) {
+        [&sink, &stopped, &keepGoing](const uint8_t* data, size_t length) {
+            if (keepGoing && !keepGoing()) { stopped = true; return false; }
             if (!sink(data, length)) { stopped = true; return false; }
             return true;
         }, kMaxRedirects);
