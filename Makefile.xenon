@@ -15,7 +15,7 @@ XDK_DIR     ?= $(HOME)/xdk360-extract/sdk/XDK
 # clang. A stock clang accepts the flag with a warning and then compiles the
 # whole title with SysV frames, which links, wraps, and is wrong in every
 # function that calls into XDK code, so name the patched one here.
-CLANG     ?= $(HOME)/llvm-xenon/build/bin/clang
+CLANG     ?= $(if $(OXDK_LLVM),$(OXDK_LLVM)/bin/clang,$(HOME)/llvm-xenon/build/bin/clang)
 XENON_ABI := 1
 
 # C++ needs libc++ built from our own headers: the XDK ships Microsoft's C++
