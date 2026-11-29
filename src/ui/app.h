@@ -201,6 +201,14 @@ private:
     void   openController(int deviceIndex);
     void   closeController(SDL_JoystickID which);
     void   handleAction(Action action);
+    void   dispatchAction(Action action);
+#if BJ_HANDHELD
+    // A phone's sidebar is a drawer, so focus there with the drawer shut
+    // is focus nobody can see. Squares the two up after every action.
+    void   settleSidebarFocus(Action action, bool wasSidebar);
+    // The page above everything on a phone. Rows already fetched are kept.
+    void   backToHome();
+#endif
     // Nothing above the current page, so back means leave.
     bool   atRootScreen() const;
     void   handleBrowseAction(Action action);

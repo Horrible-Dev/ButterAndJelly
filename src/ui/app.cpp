@@ -192,6 +192,18 @@ constexpr bool kFixedInputScheme = true;
 constexpr bool kFixedInputScheme = false;
 #endif
 
+// What B says it does. Up from any page on a phone is Home, and Home is the
+// way out; elsewhere it is the sidebar.
+#if BJ_HANDHELD
+#define BJ_HINT_UP   "$B  Home"
+#define BJ_HINT_LIBS "$B  Home"
+#define BJ_HINT_ROOT "$B  Quit"
+#else
+#define BJ_HINT_UP   "$B  Menu"
+#define BJ_HINT_LIBS "$B  Libraries"
+#define BJ_HINT_ROOT "$B  Menu"
+#endif
+
 // The page color at a given opacity, for laying over artwork.
 inline Color ShadeOf(int alpha)
 {
@@ -5475,7 +5487,8 @@ void App::tapZone(const HitZone& zone)
 
         case HitZone::Kind::Sidebar:
             bottomBarFocused_ = false;
-            sidebarFocused_   = true;
+            // A shut drawer leaves nothing for focus to sit on.
+            sidebarFocused_   = sidebarDocked_;
             // Picking somewhere to go is also finishing with the drawer.
             drawerOpen_ = false;
             openSidebarEntry(zone.index);
@@ -5691,6 +5704,63 @@ bool App::atRootScreen() const
 }
 
 void App::handleAction(Action action)
+{
+#if BJ_HANDHELD
+    const bool wasSidebar = sidebarFocused_;
+    // Back is how anything is left on a phone, never the sidebar's to keep.
+    // Let go of it first so the page underneath unwinds itself.
+    if (action == Action::Back && sidebarFocused_ && !drawerOpen_) {
+        sidebarFocused_ = false;
+    }
+    dispatchAction(action);
+    settleSidebarFocus(action, wasSidebar);
+#else
+    dispatchAction(action);
+#endif
+}
+
+#if BJ_HANDHELD
+void App::settleSidebarFocus(Action action, bool wasSidebar)
+{
+    // The pages that send focus to the sidebar on Back mean "up a level",
+    // and up from anything on a phone is Home.
+    const bool justTaken = sidebarFocused_ && !wasSidebar;
+    if (justTaken && action == Action::Back) {
+        backToHome();
+        return;
+    }
+    if (sidebarDocked_) return;
+
+    // Leaving the drawer by pad puts it away.
+    if (wasSidebar && !sidebarFocused_) { drawerOpen_ = false; return; }
+    // Left off the edge of a page: show where focus went.
+    if (justTaken && !drawerOpen_) { drawerOpen_ = true; return; }
+    // Shut some other way, so the focus goes with it.
+    if (sidebarFocused_ && !drawerOpen_) sidebarFocused_ = false;
+}
+
+void App::backToHome()
+{
+    sidebarFocused_ = false;
+    drawerOpen_     = false;
+    if (showingSeerr_) {
+        switchSource(MediaSource::Jellyfin);
+        sidebarFocused_ = false;
+        return;
+    }
+    for (size_t i = 0; i < sidebar_.size(); ++i) {
+        if (sidebar_[i].kind == SidebarEntry::Kind::Home) {
+            libraryIndex_ = (int)i;
+            break;
+        }
+    }
+    musicOpen_ = false;
+    screen_    = Screen::Home;
+    if (homeRows_.empty() && !homeLoading_) loadHome();
+}
+#endif
+
+void App::dispatchAction(Action action)
 {
     if (action == Action::Quit) { running_ = false; return; }
     if (action == Action::None) return;
@@ -6951,8 +7021,7 @@ void App::handleBrowseAction(Action action)
             // There is no visible sidebar focus on a phone, so moving it
             // looks like the press did nothing. The page above a library is
             // Home.
-            if (showingSeerr_) switchSource(MediaSource::Jellyfin);
-            else               screen_ = Screen::Home;
+            backToHome();
             return;
 #else
             sidebarFocused_ = true;
@@ -7470,7 +7539,10 @@ bool App::frame()
 
         // Whatever was last used, not whatever is plugged in.
         if (!kFixedInputScheme) {
-            if (event.type == SDL_KEYDOWN) {
+            // Android's Back gesture arrives as a key, from a hand that is
+            // still on the glass.
+            if (event.type == SDL_KEYDOWN &&
+                event.key.keysym.sym != SDLK_AC_BACK) {
                 useInputScheme(InputScheme::Keyboard);
             } else if (event.type == SDL_CONTROLLERBUTTONDOWN) {
                 useInputScheme(SchemeForController(
@@ -8095,7 +8167,7 @@ void App::drawChrome()
             } else if (keyboardOpen_) {
                 hints = "$A  Type      $Y  Delete      $B  Close keyboard";
             } else if (onSearchScreen() && items_.empty()) {
-                hints = "$A  Type a search      $B  Menu";
+                hints = "$A  Type a search      " BJ_HINT_UP;
             } else {
                 const bool drillable = !items_.empty() &&
                     itemIndex_ < (int)items_.size() &&
@@ -8107,7 +8179,7 @@ void App::drawChrome()
                     break;
                 }
                 hints  = drillable ? "$A  Open" : "$A  Details";
-                hints += navStack_.empty() ? "      $B  Libraries" : "      $B  Back";
+                hints += navStack_.empty() ? "      " BJ_HINT_LIBS : "      $B  Back";
                 if (curKind_ == LevelKind::Library) {
                     if (activeSource_ == MediaSource::Seerr) {
                         if (!discoverGenres_.empty()) hints += "      $X  Genre";
@@ -8121,7 +8193,7 @@ void App::drawChrome()
         case Screen::Home:
             if (touch) { if (!sidebarFocused_) hints = "$Y  Refresh"; break; }
             hints = sidebarFocused_ ? "$A  Open"
-                                    : "$A  Details      $B  Menu      $Y  Refresh";
+                                    : "$A  Details      " BJ_HINT_ROOT "      $Y  Refresh";
             break;
         case Screen::Settings:
             if (touch) break;
@@ -8134,7 +8206,7 @@ void App::drawChrome()
                 break;
             }
             hints = sidebarFocused_ ? "$A  Open"
-                                    : "$A  Select      $B  Menu";
+                                    : "$A  Select      " BJ_HINT_UP;
             break;
         case Screen::About:
             hints = touch ? "" : "$B  Back";
