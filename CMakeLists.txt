@@ -182,9 +182,15 @@ target_include_directories(butterandjelly PRIVATE
 target_compile_options(butterandjelly PRIVATE ${SDL2_CFLAGS_OTHER})
 
 if(NINTENDO_WIIU)
+    # devkitPro's SDL2_ttf.pc says Requires.private twice, and the second,
+    # freetype alone, wins under some pkg-configs. SDL_ttf shapes text with
+    # harfbuzz all the same, so it is named here rather than left to that.
+    pkg_check_modules(HARFBUZZ REQUIRED harfbuzz)
+
     # Static portlibs: the link order below is what wut expects.
     target_link_libraries(butterandjelly PRIVATE
         ${SDL2_TTF_LINK_LIBRARIES}
+        ${HARFBUZZ_LINK_LIBRARIES}
         ${SDL2_IMAGE_LINK_LIBRARIES}
         ${SDL2_LINK_LIBRARIES})
 
