@@ -5263,7 +5263,9 @@ bool App::handlePointer(const SDL_Event& event)
             return true;
         }
         if (wasDrag) return true;
-        useInputScheme(InputScheme::Touch);
+        // Not on a console: a Wii U GamePad is a touch screen with buttons
+        // round it, and nothing switches back once a tap has switched it.
+        if (!kFixedInputScheme) useInputScheme(InputScheme::Touch);
         if (const HitZone* zone = zoneAt(x, y)) {
             tapZone(*zone);
             return true;
@@ -9851,6 +9853,29 @@ void App::drawSearchScreen()
     // The last answer stays up while the next is in flight.
     const bool stale = searchRunning_ && !searchRows_.empty();
 
+    // A pad or keyboard moves focus, not the page, so the page follows the
+    // focus once it moves. Back on the field is the top. A wheel or a drag
+    // scrolls on its own and is left where it put the page.
+    if (searchFollow_) {
+        searchFollow_ = false;
+        if (searchOnField_) {
+            searchScrollPx_ = 0.0f;
+        } else if (searchRow_ >= 0 && searchRow_ < (int)searchRows_.size()) {
+            int top = 0;
+            for (int r = 0; r < searchRow_; ++r) {
+                top += RowTileHeight(searchRows_[(size_t)r], tileWidth) +
+                       style.headingGap + style.trailing;
+            }
+            const int height = RowTileHeight(searchRows_[(size_t)searchRow_], tileWidth) +
+                               style.headingGap + style.trailing;
+            const int body = bodyBottom - rowsTop;
+            if ((float)top < searchScrollPx_) searchScrollPx_ = (float)top;
+            if ((float)(top + height) > searchScrollPx_ + (float)body) {
+                searchScrollPx_ = (float)(top + height - body);
+            }
+        }
+    }
+
     int y = rowsTop - (int)(searchScrollPx_ + 0.5f);
     for (size_t r = 0; r < searchRows_.size(); ++r) {
         const HomeRow& row = searchRows_[r];
@@ -9897,6 +9922,7 @@ void App::drawSearchScreen()
 
 void App::handleSearchAction(Action action)
 {
+    if (action == Action::Up || action == Action::Down) searchFollow_ = true;
     if (handleServiceTabs(action)) return;
     if (handleSidebarNav(action, true)) return;
 

@@ -720,6 +720,7 @@ private:
     int                      searchRow_ = 0;      // which group has focus
     bool                     searchOnField_ = true;
     float                    searchScrollPx_ = 0.0f;
+    bool                     searchFollow_   = false;   // focus moved; bring it on screen
     float                    searchMaxScrollPx_ = 0.0f;
     // Typed but not yet asked about: the question waits for a pause.
     std::string              searchPending_;
