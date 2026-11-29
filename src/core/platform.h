@@ -55,7 +55,7 @@ inline constexpr const char* kAppTitle = BJ_TITLE_PREFIX "Butter and Jelly";
 inline constexpr const char* kAppName       = BJ_PLATFORM_NAME " Butter and Jelly";
 inline constexpr const char* kAppShortName  = "ButterAndJelly";
 // The one place the version is written. build.gradle reads it from here.
-#define BJ_APP_VERSION "0.1.6"
+#define BJ_APP_VERSION "0.1.7"
 inline constexpr const char* kAppVersion    = BJ_APP_VERSION;
 
 #define BJ_COPYRIGHT_YEAR "2026"
