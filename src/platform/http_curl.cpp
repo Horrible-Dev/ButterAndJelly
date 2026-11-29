@@ -281,6 +281,24 @@ HttpResponse Perform(CURL* curl, curl_slist* headerList)
             resp.effectiveUrl = landed;
         }
     }
+    // A slow request is logged whether or not the debug log is on, split
+    // into where the time went, since "it took ages" has five causes.
+    {
+        curl_off_t dns = 0, tcp = 0, tls = 0, first = 0, total = 0;
+        curl_easy_getinfo(curl, CURLINFO_NAMELOOKUP_TIME_T, &dns);
+        curl_easy_getinfo(curl, CURLINFO_CONNECT_TIME_T, &tcp);
+        curl_easy_getinfo(curl, CURLINFO_APPCONNECT_TIME_T, &tls);
+        curl_easy_getinfo(curl, CURLINFO_STARTTRANSFER_TIME_T, &first);
+        curl_easy_getinfo(curl, CURLINFO_TOTAL_TIME_T, &total);
+        if (total >= 2000000) {
+            LOGF("[http] slow: %s %ldms (dns %ld, connect %ld, tls %ld, "
+                 "first byte %ld)%s%s",
+                 Log::Redact(resp.effectiveUrl).c_str(),
+                 (long)(total / 1000), (long)(dns / 1000), (long)(tcp / 1000),
+                 (long)(tls / 1000), (long)(first / 1000),
+                 resp.error.empty() ? "" : ", ", resp.error.c_str());
+        }
+    }
     if (headerList) curl_slist_free_all(headerList);
     curl_easy_cleanup(curl);
     return resp;
