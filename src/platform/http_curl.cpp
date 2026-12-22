@@ -136,14 +136,9 @@ void ApplyCommonOptions(CURL* curl, const std::string& url)
 #endif
 
     curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
-    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
-    curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 5L);
-    // curl turns a redirected POST into a GET unless told otherwise, which
-    // is how a server behind a plain-to-TLS redirect answers 400 to a sign
-    // in: the body never arrives and the route is a GET one. 303 is left
-    // alone, because becoming a GET is what a 303 means.
-    curl_easy_setopt(curl, CURLOPT_POSTREDIR,
-                     (long)(CURL_REDIR_POST_301 | CURL_REDIR_POST_302));
+    // Redirects are followed by Perform, one request at a time, so it can
+    // decide which headers go to the next server.
+    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 0L);
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, g_timeoutSeconds);
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 10L);
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
@@ -257,9 +252,90 @@ std::string FirstSetCookie(const std::string& headers)
     return "";
 }
 
-HttpResponse Perform(CURL* curl, curl_slist* headerList)
+// Which server a URL names: scheme, host and port. Only http and https
+// count as an answer, so a redirect to anything else is not followed.
+struct Origin {
+    std::string scheme;
+    std::string host;
+    std::string port;
+};
+
+bool OriginOf(const std::string& url, Origin& out)
+{
+    CURLU* parts = curl_url();
+    if (!parts) return false;
+    bool ok = curl_url_set(parts, CURLUPART_URL, url.c_str(), 0) == CURLUE_OK;
+    char* scheme = nullptr;
+    char* host = nullptr;
+    char* port = nullptr;
+    ok = ok && curl_url_get(parts, CURLUPART_SCHEME, &scheme, 0) == CURLUE_OK;
+    ok = ok && curl_url_get(parts, CURLUPART_HOST, &host, 0) == CURLUE_OK;
+    ok = ok && curl_url_get(parts, CURLUPART_PORT, &port, CURLU_DEFAULT_PORT) == CURLUE_OK;
+    if (ok) {
+        out.scheme = scheme;
+        out.host = host;
+        out.port = port;
+        for (char& ch : out.scheme) if (ch >= 'A' && ch <= 'Z') ch = (char)(ch - 'A' + 'a');
+        for (char& ch : out.host)   if (ch >= 'A' && ch <= 'Z') ch = (char)(ch - 'A' + 'a');
+        ok = (out.scheme == "http" || out.scheme == "https");
+    }
+    curl_free(scheme);
+    curl_free(host);
+    curl_free(port);
+    curl_url_cleanup(parts);
+    return ok;
+}
+
+// The headers that say who the user is. They are for the server they were
+// given to, so a redirect to another host, port or scheme goes without them.
+bool IsSignInHeaderLine(const char* line)
+{
+    const char* colon = std::strchr(line, ':');
+    if (!colon) return false;
+    std::string name(line, (size_t)(colon - line));
+    for (char& ch : name) if (ch >= 'A' && ch <= 'Z') ch = (char)(ch - 'A' + 'a');
+    return name == "authorization" || name == "x-emby-authorization" ||
+           name == "x-emby-token"  || name == "x-mediabrowser-token" ||
+           name == "cookie";
+}
+
+bool IsRedirect(long status)
+{
+    return status == 301 || status == 302 || status == 303 ||
+           status == 307 || status == 308;
+}
+
+const int kMaxRedirects = 5;
+
+// Stands between curl and the caller's body handler, so the body of an
+// answer that only points somewhere else never reaches the caller.
+struct BodyGuard {
+    CURL*               curl = nullptr;
+    curl_write_callback write = nullptr;
+    void*               data = nullptr;
+    bool                following = true;
+};
+
+size_t GuardedWrite(char* ptr, size_t size, size_t nmemb, void* userdata)
+{
+    auto* guard = static_cast<BodyGuard*>(userdata);
+    long status = 0;
+    curl_easy_getinfo(guard->curl, CURLINFO_RESPONSE_CODE, &status);
+    if (guard->following && IsRedirect(status)) return size * nmemb;
+    return guard->write(ptr, size, nmemb, guard->data);
+}
+
+HttpResponse Perform(CURL* curl, curl_slist* headerList,
+                     curl_write_callback write, void* writeData)
 {
     HttpResponse resp;
+
+    BodyGuard guard;
+    guard.curl  = curl;
+    guard.write = write;
+    guard.data  = writeData;
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, GuardedWrite);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &guard);
 
     // curl's own string for any TLS failure is "SSL connect error", which
     // says nothing about which of a dozen reasons it was. The backend writes
@@ -269,11 +345,55 @@ HttpResponse Perform(CURL* curl, curl_slist* headerList)
     detail[0] = '\0';
     curl_easy_setopt(curl, CURLOPT_ERRORBUFFER, detail);
 
-    const CURLcode rc = curl_easy_perform(curl);
-    if (rc != CURLE_OK) {
-        resp.error = (detail[0] != '\0') ? detail : curl_easy_strerror(rc);
+    // The header list as given, less the sign-in headers, made the first
+    // time a redirect leaves the server the request was for.
+    curl_slist* withoutSignIn = nullptr;
+    bool leftTheServer = false;
+
+    for (int hop = 0; ; ++hop) {
+        guard.following = hop < kMaxRedirects;
+        const CURLcode rc = curl_easy_perform(curl);
+        curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &resp.status);
+        if (rc != CURLE_OK) {
+            resp.error = (detail[0] != '\0') ? detail : curl_easy_strerror(rc);
+            break;
+        }
+        if (!IsRedirect(resp.status)) break;
+
+        // Set only when the answer carried a Location, and already made
+        // absolute. It belongs to the handle, so it is copied before the
+        // handle is touched again.
+        char* location = nullptr;
+        curl_easy_getinfo(curl, CURLINFO_REDIRECT_URL, &location);
+        if (!location) break;
+        const std::string next = location;
+        if (hop >= kMaxRedirects) { resp.error = "too many redirects"; break; }
+
+        char* current = nullptr;
+        curl_easy_getinfo(curl, CURLINFO_EFFECTIVE_URL, &current);
+        Origin from, to;
+        if (!OriginOf(next, to)) { resp.error = "redirect to an address that is not http or https"; break; }
+        const bool sameServer = current && OriginOf(current, from) &&
+            from.scheme == to.scheme && from.host == to.host && from.port == to.port;
+        if (!sameServer && !leftTheServer) {
+            leftTheServer = true;
+            for (const curl_slist* h = headerList; h; h = h->next) {
+                if (!IsSignInHeaderLine(h->data)) {
+                    withoutSignIn = curl_slist_append(withoutSignIn, h->data);
+                }
+            }
+            curl_easy_setopt(curl, CURLOPT_HTTPHEADER, withoutSignIn);
+        }
+
+        // 303 means "fetch this instead". 301 and 302 keep a POST a POST:
+        // a server behind a plain-to-TLS redirect answers 400 to a sign in
+        // that arrives as a GET with no body.
+        if (resp.status == 303) {
+            curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, (char*)nullptr);
+            curl_easy_setopt(curl, CURLOPT_HTTPGET, 1L);
+        }
+        curl_easy_setopt(curl, CURLOPT_URL, next.c_str());
     }
-    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &resp.status);
     {
         char* landed = nullptr;
         if (curl_easy_getinfo(curl, CURLINFO_EFFECTIVE_URL, &landed) == CURLE_OK &&
@@ -300,6 +420,7 @@ HttpResponse Perform(CURL* curl, curl_slist* headerList)
         }
     }
     if (headerList) curl_slist_free_all(headerList);
+    if (withoutSignIn) curl_slist_free_all(withoutSignIn);
     curl_easy_cleanup(curl);
     return resp;
 }
@@ -442,15 +563,13 @@ struct StringRequest {
         if (list) curl_easy_setopt(curl, CURLOPT_HTTPHEADER, list);
         curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, CollectHeaders);
         curl_easy_setopt(curl, CURLOPT_HEADERDATA, &rawHeaders);
-        curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, WriteToString);
-        curl_easy_setopt(curl, CURLOPT_WRITEDATA, &body);
         return true;
     }
 
     HttpResponse finish(const char* verb, const std::string& url)
     {
         const uint64_t started = Log::Verbose() ? Platform::NowMs() : 0;
-        HttpResponse done = Perform(curl, list);
+        HttpResponse done = Perform(curl, list, WriteToString, &body);
         done.body      = std::move(body);
         done.setCookie = FirstSetCookie(rawHeaders);
         LOGV("[http] %s %s -> %ld, %lu bytes, %lums%s%s", verb,
@@ -522,10 +641,8 @@ bool GetToFile(const std::string& url,
     ApplyCommonOptions(curl, url);
     curl_slist* list = BuildHeaderList(headers);
     if (list) curl_easy_setopt(curl, CURLOPT_HTTPHEADER, list);
-    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, WriteToFile);
-    curl_easy_setopt(curl, CURLOPT_WRITEDATA, fp);
 
-    HttpResponse done = Perform(curl, list);
+    HttpResponse done = Perform(curl, list, WriteToFile, fp);
     std::fclose(fp);
 
     if (!done.ok()) {
@@ -571,10 +688,8 @@ HttpResponse GetStreaming(const std::string& url,
 
     curl_slist* list = BuildHeaderList(headers);
     if (list) curl_easy_setopt(curl, CURLOPT_HTTPHEADER, list);
-    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, WriteToSink);
-    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &ctx);
 
-    HttpResponse done = Perform(curl, list);
+    HttpResponse done = Perform(curl, list, WriteToSink, &ctx);
     // A caller-requested stop is not a failure; report it as such.
     if (ctx.aborted) done.error.clear();
     return done;
