@@ -387,6 +387,16 @@ std::string Lowercased(const std::string& in)
     return out;
 }
 
+// The headers that say who the user is. They are for the server they were
+// given to, so a redirect to another host or port goes without them.
+bool IsSignInHeader(const std::string& name)
+{
+    const std::string lower = Lowercased(name);
+    return lower == "authorization" || lower == "x-emby-authorization" ||
+           lower == "x-emby-token"  || lower == "x-mediabrowser-token" ||
+           lower == "cookie";
+}
+
 // The caller-facing body handler. Returning false stops the transfer, which
 // is how playback drops a segment it no longer wants.
 using Writer = std::function<bool(const uint8_t*, size_t)>;
@@ -573,6 +583,18 @@ HttpResponse Perform(const char* method, const std::string& url,
         const std::string next = ResolveRedirect(parsed, location);
         // 303, and 301/302 in practice, turn everything into a GET.
         const bool keepMethod = (response.status == 307 || response.status == 308);
+        ParsedUrl nextParsed;
+        if (ParseUrl(next, nextParsed) &&
+            (Lowercased(nextParsed.host) != Lowercased(parsed.host) ||
+             nextParsed.port != parsed.port || nextParsed.tls != parsed.tls)) {
+            HttpHeaders withoutSignIn;
+            for (const HttpHeader& h : headers) {
+                if (!IsSignInHeader(h.name)) withoutSignIn.push_back(h);
+            }
+            return Perform(keepMethod ? method : "GET", next,
+                           keepMethod ? body : nullptr, withoutSignIn, write,
+                           redirectsLeft - 1);
+        }
         return Perform(keepMethod ? method : "GET", next,
                        keepMethod ? body : nullptr, headers, write, redirectsLeft - 1);
     }
